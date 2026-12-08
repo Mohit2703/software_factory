@@ -1,1 +1,129 @@
 # software_factory
+
+Personal agent factory: a driver schedules tasks onto sandboxed executors, and every
+finished ticket comes with a completion report you read instead of the code.
+
+## Driver
+
+```sh
+bin/factory submit ENG-123 --repo ~/code/app --title "Record stop actuals" --brief brief.md
+bin/factory submit ENG-124 --repo ~/code/app --title "..." --spec spec.md   # skips Gate 1
+bin/factory run            # schedule until idle (--watch keeps waiting for approvals)
+bin/factory status         # slots, queue, what's waiting on you
+bin/factory approve ENG-123   # Gate 1 (spec) or Gate 2 (report)
+bin/factory report ENG-123    # the completion report; no id = digest of all tickets
+bin/factory logs ENG-123.build-2
+```
+
+Pipeline per ticket: `spec → Gate 1 → build → check → verify → Gate 2`.
+
+| stage  | who | what it proves |
+|--------|-----|----------------|
+| spec   | agent (opus) | writes `spec.md`: criteria + runnable Done-when commands |
+| build  | agent (sonnet), own clone | commits code + `report.json` (its own account) |
+| check  | **driver**, no model | re-runs Done-when in a fresh container; the agent's word isn't taken |
+| verify | fresh agent (sonnet), spec only | `verdict.json`: pass / fail / blocked per criterion, with evidence |
+
+| outcome | counted? | what happens |
+|---------|----------|--------------|
+| checks fail, or verify fails a criterion | yes | new build from the base commit, with the failure as feedback |
+| out of memory on standard | no | re-queued on heavy |
+| out of memory on heavy | no | needs a human straight away (a retry under the same limit is pointless) |
+| a process OOMs but the task still finishes | no | result kept and flagged; that stage starts on heavy next time |
+| container/launch error | no | one retry, then needs a human |
+| `max_build_attempts` used up | — | needs a human; report written anyway |
+
+### Memory
+
+Docker limits are ceilings, not reservations, so the driver reserves memory itself. A task
+launches only when **both** hold: fewer than `max_concurrent` containers are running, and its
+profile's limit fits in the budget left by running tasks. The budget is Docker's memory minus
+`memory_headroom` (6.7 GiB on this Mac, measured 2026-12-08), or `memory_budget` if set.
+
+| running | can start | why |
+|---------|-----------|-----|
+| heavy (4 GiB) | standard (2.5 GiB) | 6.5 ≤ 6.7 |
+| heavy (4 GiB) | heavy (4 GiB) | **waits**: 8 > 6.7 |
+| — | anything over 6.7 GiB | never fits: needs a human |
+
+The queue is strict first-in-first-out: a waiting heavy task is not overtaken by smaller ones,
+so it can't be starved. Every task records its peak memory (cgroup `memory.peak`); the run
+log shows it against the limit, which is the data for resizing the profiles.
+
+Disk: a task's clone is deleted as soon as the task is reaped, except a build the agent
+failed (kept for debugging). Approving at Gate 2 or rejecting removes the rest. Logs,
+prompts and outputs are always kept. Builds that passed are safe to delete because their
+commits are already on the ticket branch.
+
+State lives in `state/factory.db`; each task's clone, prompt, outputs and logs in
+`runs/<ticket>/<task>/`. Workers never touch your repo: the driver fetches their commits
+onto the ticket branch (`factory/<ticket>` or `--branch`). Ctrl-C is safe: containers keep
+running and the next `factory run` picks them up.
+
+Real runs need `ANTHROPIC_API_KEY` exported; the driver refuses to launch without it.
+
+### Tests
+
+```sh
+python3 -m unittest discover -s tests -t .          # parser, loaders, cross-checks
+tests/e2e.sh /tmp/factory-e2e                        # 5 tickets, 2 slots, fake agent, no model calls
+```
+
+The e2e runs 7 tickets on 2 slots and ends with 14 pass/fail assertions. It covers: spec stage
++ Gate 1, verification catching a bug the agent's own tests missed, a ticket that never
+passes, OOM re-queued on heavy, OOM on heavy stopping at a human, a task surviving an OOM kill,
+an overclaiming agent report, the memory budget never being exceeded, and clone cleanup.
+
+## Executor image (`factory-worker`)
+
+One container per task. Claude Code runs headless as a non-root user behind a
+default-deny egress firewall.
+
+```sh
+make build      # build factory-worker:0.3.0
+make selftest   # prove the isolation properties (no model calls)
+make shell      # interactive shell as the worker, firewall on
+PROFILE=heavy make selftest
+```
+
+### Profiles (`config/executors.json`)
+
+| profile  | cpus | memory | pids | for |
+|----------|------|--------|------|-----|
+| standard | 2    | 2.5 GB | 512  | build: edit, unit tests, lint, typecheck |
+| heavy    | 2    | 4 GB   | 1024 | verify: Playwright/Chromium, big TS builds |
+
+`max_concurrent` is 2 for the current 7.65 GB Docker VM (measured 2026-12-08).
+Raise to 5 after giving Docker ~14 GB. Memory and swap are set equal so a task
+that exceeds its limit is killed (exit 137), never left thrashing.
+
+### Run contract
+
+| mount / env           | meaning |
+|-----------------------|---------|
+| `/workspace` (rw)     | the task's own clone |
+| `/task/prompt.md` (ro)| the task prompt |
+| `/out` (rw)           | `result.json`, `stderr.log`, `exit_code`, stage outputs |
+| `ANTHROPIC_API_KEY`   | the **only** secret a run receives |
+| `TASK_MODEL`, `TASK_MAX_TURNS` | optional |
+| `FACTORY_EXTRA_DOMAINS` | extra HTTPS hosts for this task, comma separated |
+
+### Security model
+
+- Starts as root only to install the firewall, then `setpriv` drops to `worker`
+  with zero capabilities and `no-new-privs`. The worker cannot change the rules.
+- Egress: HTTPS to `allowlist.txt` hosts only; DNS only to the configured
+  resolver; IPv6 denied. Everything else is rejected.
+- **Fails closed**: without `NET_ADMIN` the firewall cannot install and the
+  container exits 1 before any task runs (verified 2026-12-08).
+- No git push token, cloud keys or DB URLs. The driver pushes and opens PRs.
+
+### Known gaps (not fixed yet)
+
+| gap | risk | planned fix |
+|-----|------|-------------|
+| DNS goes to Docker's resolver, which forwards any name upstream | data could leave via DNS queries | local DNS proxy answering allowlisted names only |
+| Allowlist is resolved to IPs once, at start | shared CDN IPs admit other sites; IP rotation can break a long task | SNI-filtering proxy |
+| No cross-model (Codex) review stage yet | reports say so | add a review stage on the Azure credits |
+| Generic base: no repo dependencies | tests can't run for a real repo yet | per-repo image `FROM factory-worker` |
+| Harness (skills, hooks, CLAUDE.md) not inside | workers don't follow house rules | mount a curated, network-free `~/.claude` read-only |

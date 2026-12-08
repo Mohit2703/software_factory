@@ -1,0 +1,13 @@
+[project]
+name = "software-factory"
+version = "0.3.0"
+description = "Personal software factory: a driver that runs agent tasks in sandboxed Docker executors."
+requires-python = ">=3.10"
+license = "MIT"
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP"]

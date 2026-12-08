@@ -1,0 +1,21 @@
+{
+  "image": "factory-worker:0.3.0",
+  "max_concurrent": 2,
+  "max_build_attempts": 2,
+  "max_turns": 60,
+  "memory_headroom": "1g",
+  "memory_budget": null,
+  "profiles": {
+    "standard": {
+      "cpus": 2,
+      "memory": "2560m",
+      "pids": 512
+    },
+    "heavy": {
+      "cpus": 2,
+      "memory": "4g",
+      "pids": 1024
+    }
+  },
+  "notes": "Two limits apply: max_concurrent containers, and memory. The memory budget is Docker's VM memory minus memory_headroom (7.65 GB - 1 GB on 2026-12-08), unless memory_budget is set. A task launches only if its profile's limit fits in what running tasks leave free."
+}

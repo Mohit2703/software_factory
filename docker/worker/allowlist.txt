@@ -1,0 +1,7 @@
+# Default egress allowlist for factory workers. HTTPS (443) only.
+# Everything else is rejected. Add per-task domains at run time with
+#   FACTORY_EXTRA_DOMAINS="a.example.com,b.example.com"
+api.anthropic.com        # Claude API (ANTHROPIC_API_KEY)
+registry.npmjs.org       # npm packages
+pypi.org                 # Python package index
+files.pythonhosted.org   # Python package files
