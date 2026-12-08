@@ -35,6 +35,42 @@ Pipeline per ticket: `spec → Gate 1 → build → check → verify → Gate 2`
 | container/launch error | no | one retry, then needs a human |
 | `max_build_attempts` used up | — | needs a human; report written anyway |
 
+### Per-repo config: `config/repos/<name>.json`
+
+A repo is matched to its config by its `origin` URL (or `submit --repo-config NAME`; `none`
+for the generic image). The config gives it:
+
+| key | what it does |
+|-----|--------------|
+| `dockerfile`, `lockfiles` | a repo image built **on your machine** from the lockfiles at the base commit; tag = hash of lockfiles + Dockerfile + base image, so a dependency change on base asks for a rebuild instead of running stale |
+| `build_secrets` | credentials for private dependencies at build time only (`{"env": NAME}` or `{"command": [...]}`), passed to BuildKit by env var name; never in a layer, never in a worker |
+| `base` | default `--base` (e.g. `origin/staging`) |
+| `setup` | shell lines run in `/workspace` before every task (e.g. link the baked `node_modules`) |
+| `env`, `extra_domains` | environment for the workers; extra HTTPS hosts for the firewall |
+| `services`, `service_stages` | containers (Postgres, Redis, ...) on a private network per task, reachable by name; the firewall admits exactly those name:port pairs; their memory counts in the budget; removed with the task |
+| `prompt_notes` | appended to the spec, build and verify prompts |
+| `checks` | run by the check stage after the spec's Done-when |
+| `notes` | for people: why the config is the way it is |
+
+```sh
+bin/factory image tag   myrepo --repo ~/code/myrepo     # which image a ticket would need
+bin/factory image build myrepo --repo ~/code/myrepo     # build it (its build_secrets must be available)
+bin/factory submit ENG-123 --repo ~/code/myrepo --title "..." --spec spec.md   # base from the config
+```
+
+`submit` refuses a ticket whose image is not built and prints the build command.
+
+Configs live in `config/repos/`, which is git-ignored apart from its README: they name private
+repositories and registries. `tests/fixtures/repos/fixture.json` is a committed example.
+
+Measured 2026-12-08 on a private Python + Next.js monorepo with two private dependencies and
+Postgres, Redis and DynamoDB: repo image 4.58 GB (8.79 GB before the `chown -R` layer was
+removed); a fake-agent ticket ran build → check → verify with all three services attached; the
+check ran 33 integration tests against them with 0 skipped, a Jest test and the lint check, peak
+319 MiB; nothing left behind; a scan of the image found neither build token in any file or
+layer. Not measured yet: a real model's memory, or a full test suite. A task with those services
+reserves its profile plus 1.4 GiB, so on a 6.7 GiB budget only one runs at a time.
+
 ### After the PR merges: `factory prune`
 
 The driver never hears about a merge, so Gate 2 can't clean up the branch. While tickets run,
@@ -104,6 +140,7 @@ logs as a build artifact for 7 days.
 python3 -m unittest discover -s tests -t .          # parser, loaders, cross-checks
 tests/e2e.sh /tmp/factory-e2e                        # 7 tickets, 2 slots, fake agent, no model calls
 tests/e2e_prune.sh /tmp/factory-e2e                  # then: squash-merge one on an origin, prune, 12 checks
+tests/e2e_services.sh /tmp/factory-svc               # repo config with a Redis service, 9 checks
 ```
 
 The e2e runs 7 tickets on 2 slots and ends with 14 pass/fail assertions. It covers: spec stage

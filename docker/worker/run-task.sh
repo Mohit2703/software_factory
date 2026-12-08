@@ -12,6 +12,7 @@ OUT="${TASK_OUT_DIR:-/out}"
 [[ -r "$PROMPT_FILE" ]] || { echo "[run] no prompt at $PROMPT_FILE" >&2; exit 2; }
 [[ -w "$OUT" ]] || { echo "[run] $OUT is not writable" >&2; exit 2; }
 cd /workspace || { echo "[task] /workspace is missing" >&2; exit 2; }
+/usr/local/bin/task-setup.sh || exit $?
 
 if [[ "${FACTORY_AGENT:-claude}" == "script" ]]; then
   [[ -x /task/agent.sh ]] || { echo "[run] FACTORY_AGENT=script but /task/agent.sh is missing" >&2; exit 2; }

@@ -70,7 +70,12 @@ def connect(path: Path = DB_PATH) -> sqlite3.Connection:
 
 MIGRATIONS = {
     "tasks": {"peak_mem_bytes": "INTEGER", "mem_limit_bytes": "INTEGER"},
-    "tickets": {"merged_at": "REAL", "pruned_at": "REAL"},  # set by `factory prune`
+    "tickets": {
+        "merged_at": "REAL",  # set by `factory prune`
+        "pruned_at": "REAL",
+        "repo_config": "TEXT",  # config/repos/<name>.json, if the repo has one
+        "image": "TEXT",  # the repo image, tagged by its lockfiles at base_sha
+    },
 }
 
 

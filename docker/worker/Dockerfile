@@ -36,7 +36,7 @@ RUN userdel -r node \
 
 COPY allowlist.txt /etc/factory/allowlist.txt
 COPY gitignore /etc/factory/gitignore
-COPY --chmod=0755 init-firewall.sh entrypoint.sh run-task.sh check-task.sh selftest.sh /usr/local/bin/
+COPY --chmod=0755 init-firewall.sh entrypoint.sh run-task.sh check-task.sh selftest.sh task-setup.sh /usr/local/bin/
 
 ENV CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 \
     DISABLE_AUTOUPDATER=1 \

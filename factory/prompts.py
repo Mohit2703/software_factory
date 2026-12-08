@@ -18,3 +18,10 @@ def feedback_block(feedback: str | None) -> str:
         "This attempt starts again from the base commit; the previous attempt's work is gone. "
         "What went wrong:\n\n" + feedback.strip() + "\n"
     )
+
+
+def repo_block(rc) -> str:
+    """What the agent needs to know about this repository's sandbox, from its repo config."""
+    if rc is None or not rc.prompt_notes:
+        return ""
+    return "## This repository\n\n" + rc.prompt_notes.strip() + "\n"

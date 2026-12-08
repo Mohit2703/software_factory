@@ -5,7 +5,7 @@ import json
 import sys
 from pathlib import Path
 
-from . import config, db, report
+from . import config, db, report, repos
 from . import spec as specmod
 from .driver import Driver
 from .executor import ExecutorError
@@ -75,7 +75,10 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("ticket")
     s.add_argument("--repo", required=True, help="path to the git repository")
     s.add_argument("--title", required=True)
-    s.add_argument("--base", default="HEAD", help="ref the work starts from (default HEAD)")
+    s.add_argument("--base", help="ref the work starts from (default: the repo config's base, else HEAD)")
+    s.add_argument(
+        "--repo-config", help="config/repos/<name>.json to use (default: matched by origin URL; 'none' for none)"
+    )
     s.add_argument("--branch", help="branch to create (default factory/<ticket>); use Linear's gitBranchName")
     g = s.add_mutually_exclusive_group(required=True)
     g.add_argument("--spec", help="an approved spec: skips the spec stage and Gate 1")
@@ -99,6 +102,11 @@ def main(argv: list[str] | None = None) -> int:
     lg.add_argument("task")
     rp = sub.add_parser("report", help="completion report for a ticket, or a digest of all")
     rp.add_argument("ticket", nargs="?")
+    im = sub.add_parser("image", help="build a repo's worker image (dependencies from its lockfiles)")
+    im.add_argument("action", choices=["build", "tag"])
+    im.add_argument("name", help="repo config name (config/repos/<name>.json)")
+    im.add_argument("--repo", required=True, help="path to a clone of the repository")
+    im.add_argument("--ref", help="lockfiles from this ref (default: the config's base)")
     pr = sub.add_parser("prune", help="after merging: mark merged tickets, delete their branches and old run folders")
     pr.add_argument("--keep-days", type=float, default=7, help="days to keep run folders after merge or reject (7)")
     pr.add_argument("--dry-run", action="store_true", help="say what would be removed, change nothing")
@@ -111,7 +119,17 @@ def main(argv: list[str] | None = None) -> int:
     drv = Driver(conn, config.load())
     try:
         if args.cmd == "submit":
-            drv.submit(args.ticket, args.repo, args.title, args.base, args.branch, args.spec, args.brief, args.agent)
+            drv.submit(
+                args.ticket,
+                args.repo,
+                args.title,
+                args.base,
+                args.branch,
+                args.spec,
+                args.brief,
+                args.agent,
+                args.repo_config,
+            )
         elif args.cmd == "run":
             return drv.run(watch=args.watch)
         elif args.cmd == "status":
@@ -132,9 +150,18 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"(saved to {path})", file=sys.stderr)
             else:
                 print(report.digest(conn))
+        elif args.cmd == "image":
+            rc = repos.load(args.name)
+            repo = Path(args.repo).resolve()
+            ref = args.ref or rc.base or "HEAD"
+            if args.action == "tag":
+                tag = repos.image_tag(rc, repo, repos.gitops.resolve(repo, ref), drv.cfg["image"])
+                print(f"{tag} ({'built' if tag and repos.image_exists(tag) else 'not built'})")
+            else:
+                print(f"built {repos.build_image(rc, repo, ref, drv.cfg['image'])}")
         elif args.cmd == "prune":
             return prune(drv, args.keep_days, args.dry_run, not args.no_fetch, args.into, args.rejected_branches)
-    except (ValueError, KeyError, GitError, specmod.SpecError, FileNotFoundError) as e:
+    except (ValueError, KeyError, GitError, specmod.SpecError, FileNotFoundError, ExecutorError) as e:
         print(f"factory: {e}", file=sys.stderr)
         return 1
     return 0

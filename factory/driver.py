@@ -12,7 +12,7 @@ import sys
 import time
 from pathlib import Path
 
-from . import db, gitops, prompts, report
+from . import db, gitops, prompts, report, repos
 from . import spec as specmod
 from .config import FAKE_AGENT, RUNS
 from .executor import ExecutorError, LocalDocker
@@ -25,6 +25,14 @@ MAX_SPEC_ATTEMPTS = 2
 MAX_VERIFY_RUNS = 2  # verifier crashes / bad verdict files, per build attempt
 MAX_INFRA_RETRIES = 1  # launch/startup errors; out-of-memory has its own rule
 TICKET_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+
+
+# Runs before the repo's setup commands in /task/setup.sh: wait for each service's port.
+SETUP_PRELUDE = """wait_for() {
+  for _ in $(seq 120); do (exec 3<>"/dev/tcp/$1/$2") 2>/dev/null && return 0; sleep 1; done
+  echo "[setup] service $1:$2 never accepted a connection" >&2; return 1
+}
+"""
 
 
 class LaunchBlocked(Exception):
@@ -102,6 +110,17 @@ class Driver:
     def limit(self, profile: str) -> int:
         return parse_mem(self.cfg["profiles"][profile]["memory"])
 
+    def repo_cfg(self, ticket: sqlite3.Row) -> repos.RepoConfig | None:
+        return repos.load(ticket["repo_config"]) if ticket["repo_config"] else None
+
+    def services(self, task: sqlite3.Row) -> list[repos.Service]:
+        rc = self.repo_cfg(self.ticket(task["ticket_id"]))
+        return rc.services_for(task["stage"]) if rc else []
+
+    def reserve(self, task: sqlite3.Row) -> int:
+        """Memory a task holds while it runs: its worker's limit plus its service containers'."""
+        return self.limit(task["profile"]) + sum(parse_mem(s.memory) for s in self.services(task))
+
     @property
     def budget(self) -> int:
         """Memory the factory may reserve: an explicit memory_budget, or Docker's memory minus headroom."""
@@ -158,11 +177,12 @@ class Driver:
         ticket_id: str,
         repo: str,
         title: str,
-        base: str,
+        base: str | None,
         branch: str | None,
         spec_file: str | None,
         brief_file: str | None,
         agent: str,
+        repo_config: str | None = None,
     ) -> None:
         if not TICKET_ID.match(ticket_id):
             raise ValueError("ticket id: letters, digits, '-' and '_' only")
@@ -170,7 +190,18 @@ class Driver:
             raise ValueError(f"ticket {ticket_id} already exists")
         repo_path = Path(repo).resolve()
         gitops.git("rev-parse", "--git-dir", cwd=repo_path)
+        if repo_config == "none":
+            rc = None
+        else:
+            rc = repos.load(repo_config) if repo_config else repos.find(repo_path)
+        base = base or (rc.base if rc and rc.base else "HEAD")
         base_sha = gitops.resolve(repo_path, base)
+        image = repos.image_tag(rc, repo_path, base_sha, self.cfg["image"]) if rc else None
+        if image and not repos.image_exists(image):
+            raise ValueError(
+                f"{rc.name} needs its image {image} for {base} ({base_sha[:7]}): its lockfiles changed or it "
+                f"was never built. Build it with:\n  factory image build {rc.name} --repo {repo_path} --ref {base}"
+            )
         branch = branch or f"factory/{ticket_id.lower()}"
         if gitops.branch_exists(repo_path, branch):
             raise ValueError(f"branch {branch} already exists in {repo_path}; choose another with --branch")
@@ -190,7 +221,7 @@ class Driver:
         now = db.now()
         self.conn.execute(
             "INSERT INTO tickets (id, title, repo, base_ref, base_sha, branch, agent, brief_path, spec_path,"
-            " state, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            " state, created_at, updated_at, repo_config, image) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 ticket_id,
                 title,
@@ -204,10 +235,13 @@ class Driver:
                 "build" if spec_file else "spec",
                 now,
                 now,
+                rc.name if rc else None,
+                image,
             ),
         )
         how = "spec supplied, Gate 1 skipped" if spec_file else "spec stage first"
-        self.log(f"submitted ({how}); base {base_sha[:7]} → {branch}", ticket=ticket_id)
+        where = f"repo config {rc.name}, image {image or self.cfg['image']}" if rc else "generic image"
+        self.log(f"submitted ({how}); base {base_sha[:7]} → {branch}; {where}", ticket=ticket_id)
         self.new_task(ticket_id, "build" if spec_file else "spec", 1)
 
     def new_task(
@@ -300,7 +334,8 @@ class Driver:
         }
         (task_dir / "meta.json").write_text(json.dumps(meta, indent=2))
         spec_text = Path(t["spec_path"]).read_text() if t["spec_path"] else ""
-        common = {"TICKET_ID": t["id"], "TITLE": t["title"]}
+        rc = self.repo_cfg(t)
+        common = {"TICKET_ID": t["id"], "TITLE": t["title"], "REPO_NOTES": prompts.repo_block(rc)}
         if stage == "spec":
             prompt = prompts.render(
                 "spec",
@@ -321,11 +356,22 @@ class Driver:
             prompt = prompts.render("verify", **common, SPEC=spec_text)
         else:  # check: the driver's own re-run of the Done-when commands
             prompt = None
-            (task_dir / "checks.txt").write_text("\n".join(specmod.parse(spec_text).done_when) + "\n")
+            checks = specmod.parse(spec_text).done_when + (rc.checks if rc else [])
+            (task_dir / "checks.txt").write_text("\n".join(checks) + "\n")
         if prompt is not None:
             (task_dir / "prompt.md").write_text(prompt)
 
         env = {"TASK_MAX_TURNS": str(self.cfg["max_turns"])}
+        services = rc.services_for(stage) if rc else []
+        if rc:
+            env.update(rc.env)
+            if rc.extra_domains:
+                env["FACTORY_EXTRA_DOMAINS"] = ",".join(rc.extra_domains)
+            if services:
+                env["FACTORY_ALLOW_TCP"] = " ".join(f"{s.name}:{s.port}" for s in services)
+            setup = [f"wait_for {s.name} {s.port}" for s in services] + rc.setup
+            if setup:
+                (task_dir / "setup.sh").write_text(SETUP_PRELUDE + "\n".join(setup) + "\n")
         pass_env: list[str] = []
         if stage != "check":
             if t["agent"] == "fake":
@@ -337,18 +383,38 @@ class Driver:
                 pass_env = ["ANTHROPIC_API_KEY"]
 
         _open_perms(run_dir)
-        name = self.ex.launch(
-            task["id"],
-            task["profile"],
-            "check" if stage == "check" else "run",
-            repo_dir,
-            task_dir,
-            out_dir,
-            env,
-            pass_env,
-        )
+        network = None
+        if services:
+            network = self.ex.start_services(task["id"], services)
+            self.wait_ready(task, services)
+        try:
+            name = self.ex.launch(
+                task["id"],
+                task["profile"],
+                "check" if stage == "check" else "run",
+                repo_dir,
+                task_dir,
+                out_dir,
+                env,
+                pass_env,
+                image=t["image"],
+                network=network,
+            )
+        except ExecutorError:
+            self.ex.stop_services(task["id"])
+            raise
         self.set_task(task["id"], state="running", container=name, started_at=db.now(), start_sha=start_sha)
-        self.log(f"▶ started ({self.mem(task['profile'])})", ticket=t["id"], task=task["id"])
+        extra = f" + {', '.join(s.name for s in services)}" if services else ""
+        self.log(f"▶ started ({self.mem(task['profile'])}{extra})", ticket=t["id"], task=task["id"])
+
+    def wait_ready(self, task: sqlite3.Row, services: list[repos.Service], timeout: float = 120) -> None:
+        """Block until every service's readiness command passes. Postgres takes a few seconds."""
+        deadline = time.time() + timeout
+        while waiting := self.ex.services_ready(task["id"], services):
+            if time.time() > deadline:
+                self.ex.stop_services(task["id"])
+                raise ExecutorError(f"services not ready after {timeout:.0f}s: {', '.join(waiting)}")
+            time.sleep(1)
 
     # ----- reaping and classifying -----
 
@@ -365,6 +431,7 @@ class Driver:
         out = run_dir / "out"
         self.ex.save_logs(task["container"], run_dir / "container.log")
         self.ex.remove(task["container"])
+        self.ex.stop_services(task["id"])
 
         cost = turns = None
         try:
@@ -595,7 +662,7 @@ class Driver:
     # ----- the loop -----
 
     def does_not_fit(self, task: sqlite3.Row) -> None:
-        need = self.limit(task["profile"])
+        need = self.reserve(task)
         self.set_task(
             task["id"],
             state="failed",
@@ -617,7 +684,7 @@ class Driver:
             if self._last_wait != task["id"]:
                 self._last_wait = task["id"]
                 self.log(
-                    f"waiting for memory: needs {fmt_mem(self.limit(task['profile']))}, "
+                    f"waiting for memory: needs {fmt_mem(self.reserve(task))}, "
                     f"{fmt_mem(self.budget - used)} free of {fmt_mem(self.budget)}",
                     ticket=task["ticket_id"],
                     task=task["id"],
@@ -636,7 +703,7 @@ class Driver:
                 launch, too_big, waiting = pick_launchable(
                     self.tasks_in("ready"),
                     self.tasks_in("running"),
-                    lambda t: self.limit(t["profile"]),
+                    self.reserve,
                     self.budget,
                     slots,
                 )

@@ -6,6 +6,8 @@ You are the VERIFY stage of a software factory. You did not write this code. You
 
 {{SPEC}}
 
+{{REPO_NOTES}}
+
 ## Rules
 
 - Do not modify tracked files in /workspace and do not commit. Put scratch scripts in /tmp.

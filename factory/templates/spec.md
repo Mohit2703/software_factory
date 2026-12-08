@@ -6,6 +6,8 @@ You are the SPEC stage of a software factory. Your only output is a specificatio
 
 {{BRIEF}}
 
+{{REPO_NOTES}}
+
 {{FEEDBACK}}
 
 ## What to do

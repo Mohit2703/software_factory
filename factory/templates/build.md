@@ -6,6 +6,8 @@ You are the BUILD stage of a software factory. Implement the approved spec below
 
 {{SPEC}}
 
+{{REPO_NOTES}}
+
 {{FEEDBACK}}
 
 ## Rules
