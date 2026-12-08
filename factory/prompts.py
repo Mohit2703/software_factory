@@ -1,0 +1,20 @@
+from __future__ import annotations
+
+from .config import TEMPLATES
+
+
+def render(name: str, **values: object) -> str:
+    text = (TEMPLATES / f"{name}.md").read_text()
+    for key, value in values.items():
+        text = text.replace("{{" + key + "}}", str(value))
+    return text
+
+
+def feedback_block(feedback: str | None) -> str:
+    if not feedback:
+        return ""
+    return (
+        "## Your previous attempt failed\n\n"
+        "This attempt starts again from the base commit; the previous attempt's work is gone. "
+        "What went wrong:\n\n" + feedback.strip() + "\n"
+    )

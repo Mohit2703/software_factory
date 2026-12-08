@@ -1,0 +1,670 @@
+"""The driver: deterministic code, not an LLM. It schedules stage tasks onto executor slots,
+classifies every outcome, retries within bounds, and stops at the two human gates."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import sqlite3
+import sys
+import time
+from pathlib import Path
+
+from . import db, gitops, prompts, report
+from . import spec as specmod
+from .config import FAKE_AGENT, RUNS
+from .executor import ExecutorError, LocalDocker
+from .resources import fmt_mem, parse_mem, pick_launchable
+
+STAGE_PROFILE = {"spec": "standard", "build": "standard", "check": "standard", "verify": "heavy"}
+STAGE_MODEL = {"spec": "opus", "build": "sonnet", "verify": "sonnet"}
+AGENT_STAGES = ("spec", "build", "verify")  # stages where a model does the work
+MAX_SPEC_ATTEMPTS = 2
+MAX_VERIFY_RUNS = 2  # verifier crashes / bad verdict files, per build attempt
+MAX_INFRA_RETRIES = 1  # launch/startup errors; out-of-memory has its own rule
+TICKET_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+
+
+class LaunchBlocked(Exception):
+    """Nothing more should launch until the operator fixes something (e.g. a missing credential)."""
+
+
+def _tail(path: Path, n: int = 30) -> str:
+    try:
+        return "\n".join(path.read_text(errors="replace").splitlines()[-n:])
+    except FileNotFoundError:
+        return ""
+
+
+def _dir_size(root: Path) -> int:
+    total = 0
+    for dirpath, _dirs, files in os.walk(root):
+        for name in files:
+            try:
+                total += os.lstat(os.path.join(dirpath, name)).st_size
+            except OSError:
+                pass
+    return total
+
+
+def _open_perms(root: Path) -> None:
+    """The worker runs as uid 1000; make its run directory writable regardless of host uid."""
+    for dirpath, _dirs, files in os.walk(root):
+        os.chmod(dirpath, 0o777)
+        for name in files:
+            p = os.path.join(dirpath, name)
+            if not os.path.islink(p):
+                mode = os.stat(p).st_mode
+                os.chmod(p, mode | 0o666 | (0o111 if mode & 0o100 else 0))
+
+
+class Driver:
+    def __init__(self, conn: sqlite3.Connection, cfg: dict, out=sys.stdout):
+        self.conn, self.cfg, self.out = conn, cfg, out
+        self.ex = LocalDocker(cfg["image"], cfg["profiles"])
+        self._budget: int | None = None
+        self._last_wait: str | None = None
+
+    # ----- bookkeeping -----
+
+    def log(self, msg: str, ticket: str | None = None, task: str | None = None) -> None:
+        self.conn.execute("INSERT INTO events VALUES (?, ?, ?, ?)", (db.now(), ticket, task, msg))
+        who = task or ticket or "factory"
+        print(f"{time.strftime('%H:%M:%S')}  {who:<24} {msg}", file=self.out, flush=True)
+
+    def ticket(self, tid: str) -> sqlite3.Row | None:
+        return self.conn.execute("SELECT * FROM tickets WHERE id = ?", (tid,)).fetchone()
+
+    def task(self, tid: str) -> sqlite3.Row:
+        return self.conn.execute("SELECT * FROM tasks WHERE id = ?", (tid,)).fetchone()
+
+    def tasks_in(self, state: str) -> list[sqlite3.Row]:
+        return self.conn.execute("SELECT * FROM tasks WHERE state = ? ORDER BY created_at, rowid", (state,)).fetchall()
+
+    def _update(self, table: str, row_id: str, **fields) -> None:
+        if table == "tickets":
+            fields["updated_at"] = db.now()
+        cols = ", ".join(f"{k} = ?" for k in fields)
+        self.conn.execute(f"UPDATE {table} SET {cols} WHERE id = ?", (*fields.values(), row_id))
+
+    def set_ticket(self, tid: str, **fields) -> None:
+        self._update("tickets", tid, **fields)
+
+    def set_task(self, tid: str, **fields) -> None:
+        self._update("tasks", tid, **fields)
+
+    def mem(self, profile: str) -> str:
+        p = self.cfg["profiles"][profile]
+        return f"{p['cpus']} cpu, {fmt_mem(self.limit(profile))}"
+
+    def limit(self, profile: str) -> int:
+        return parse_mem(self.cfg["profiles"][profile]["memory"])
+
+    @property
+    def budget(self) -> int:
+        """Memory the factory may reserve: an explicit memory_budget, or Docker's memory minus headroom."""
+        if self._budget is None:
+            if self.cfg.get("memory_budget"):
+                self._budget = parse_mem(self.cfg["memory_budget"])
+            else:
+                self._budget = self.ex.capacity() - parse_mem(self.cfg["memory_headroom"])
+        return self._budget
+
+    def add_note(self, task_id: str, note: str) -> None:
+        notes = json.loads(self.task(task_id)["notes"] or "[]")
+        if note not in notes:
+            notes.append(note)
+            self.set_task(task_id, notes=json.dumps(notes))
+
+    def had_oom(self, ticket_id: str, stage: str) -> bool:
+        return (
+            self.conn.execute(
+                "SELECT COUNT(*) FROM tasks WHERE ticket_id = ? AND stage = ?"
+                " AND (failure_kind = 'infra:oom' OR notes LIKE '%oom_survived%')",
+                (ticket_id, stage),
+            ).fetchone()[0]
+            > 0
+        )
+
+    # ----- disk -----
+
+    def drop_clone(self, task: sqlite3.Row) -> int:
+        """Delete a task's clone; logs, prompt and outputs stay. Returns bytes freed."""
+        repo = Path(task["run_dir"]) / "repo"
+        if not repo.exists():
+            return 0
+        size = _dir_size(repo)
+        try:
+            shutil.rmtree(repo)
+        except OSError as e:  # say so: a silent failure here would fill the disk unnoticed
+            self.log(f"could not remove clone {repo}: {e}", ticket=task["ticket_id"], task=task["id"])
+            return 0
+        return size
+
+    def cleanup_ticket(self, ticket_id: str) -> None:
+        tasks = self.conn.execute("SELECT * FROM tasks WHERE ticket_id = ?", (ticket_id,)).fetchall()
+        freed = sum(self.drop_clone(t) for t in tasks)
+        if freed:
+            self.log(f"cleaned up: {fmt_mem(freed)} of clones removed; logs and outputs kept", ticket=ticket_id)
+        else:
+            self.log("no clones left to remove; logs and outputs kept", ticket=ticket_id)
+
+    # ----- intake -----
+
+    def submit(
+        self,
+        ticket_id: str,
+        repo: str,
+        title: str,
+        base: str,
+        branch: str | None,
+        spec_file: str | None,
+        brief_file: str | None,
+        agent: str,
+    ) -> None:
+        if not TICKET_ID.match(ticket_id):
+            raise ValueError("ticket id: letters, digits, '-' and '_' only")
+        if self.ticket(ticket_id):
+            raise ValueError(f"ticket {ticket_id} already exists")
+        repo_path = Path(repo).resolve()
+        gitops.git("rev-parse", "--git-dir", cwd=repo_path)
+        base_sha = gitops.resolve(repo_path, base)
+        branch = branch or f"factory/{ticket_id.lower()}"
+        if gitops.branch_exists(repo_path, branch):
+            raise ValueError(f"branch {branch} already exists in {repo_path}; choose another with --branch")
+
+        tdir = RUNS / ticket_id
+        tdir.mkdir(parents=True, exist_ok=True)
+        spec_path = brief_path = None
+        if spec_file:
+            text = Path(spec_file).read_text()
+            specmod.parse(text)  # refuse a spec the driver can't use
+            spec_path = tdir / "spec.md"
+            spec_path.write_text(text)
+        else:
+            brief_path = tdir / "brief.md"
+            brief_path.write_text(Path(brief_file).read_text())
+
+        now = db.now()
+        self.conn.execute(
+            "INSERT INTO tickets (id, title, repo, base_ref, base_sha, branch, agent, brief_path, spec_path,"
+            " state, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                ticket_id,
+                title,
+                str(repo_path),
+                base,
+                base_sha,
+                branch,
+                agent,
+                str(brief_path) if brief_path else None,
+                str(spec_path) if spec_path else None,
+                "build" if spec_file else "spec",
+                now,
+                now,
+            ),
+        )
+        how = "spec supplied, Gate 1 skipped" if spec_file else "spec stage first"
+        self.log(f"submitted ({how}); base {base_sha[:7]} → {branch}", ticket=ticket_id)
+        self.new_task(ticket_id, "build" if spec_file else "spec", 1)
+
+    def new_task(
+        self,
+        ticket_id: str,
+        stage: str,
+        attempt: int,
+        profile: str | None = None,
+        feedback: str | None = None,
+        infra_retries: int = 0,
+    ) -> str:
+        n = (
+            self.conn.execute(
+                "SELECT COUNT(*) FROM tasks WHERE ticket_id = ? AND stage = ?", (ticket_id, stage)
+            ).fetchone()[0]
+            + 1
+        )
+        tid = f"{ticket_id}.{stage}-{n}"
+        if profile is None:
+            profile = STAGE_PROFILE[stage]
+            if profile == "standard" and self.had_oom(ticket_id, stage):
+                profile = "heavy"  # this stage ran out of memory before on this ticket
+        self.conn.execute(
+            "INSERT INTO tasks (id, ticket_id, stage, attempt, profile, state, run_dir, feedback,"
+            " created_at, infra_retries) VALUES (?, ?, ?, ?, ?, 'ready', ?, ?, ?, ?)",
+            (tid, ticket_id, stage, attempt, profile, str(RUNS / ticket_id / tid), feedback, db.now(), infra_retries),
+        )
+        self.log(f"queued (attempt {attempt}, {profile})", ticket=ticket_id, task=tid)
+        return tid
+
+    # ----- gates -----
+
+    def approve(self, ticket_id: str) -> str:
+        t = self.ticket(ticket_id)
+        if t is None:
+            raise ValueError(f"no ticket {ticket_id}")
+        if t["state"] == "gate1":
+            self.set_ticket(ticket_id, state="build")
+            self.log("Gate 1 approved: spec accepted", ticket=ticket_id)
+            self.new_task(ticket_id, "build", 1)
+            return "Spec approved. Run `factory run` to build it."
+        if t["state"] == "gate2":
+            self.set_ticket(ticket_id, state="approved")
+            self.log("Gate 2 approved", ticket=ticket_id)
+            self.cleanup_ticket(ticket_id)
+            rpt = RUNS / ticket_id / "report.md"
+            return (
+                "Approved. The branch is in your repo; to open the draft PR:\n"
+                f"  cd {t['repo']}\n"
+                f"  git push -u origin {t['branch']}\n"
+                f'  gh pr create --draft --head {t["branch"]} --title "{t["title"]}" --body-file {rpt}'
+            )
+        raise ValueError(f"{ticket_id} is not at a gate (state: {t['state']})")
+
+    def reject(self, ticket_id: str, reason: str) -> None:
+        t = self.ticket(ticket_id)
+        if t is None or t["state"] not in ("gate1", "gate2", "needs_human"):
+            raise ValueError(f"{ticket_id} is not at a gate")
+        self.set_ticket(ticket_id, state="rejected", note=reason)
+        self.log(f"rejected: {reason}", ticket=ticket_id)
+        self.cleanup_ticket(ticket_id)
+
+    # ----- launching -----
+
+    def launch(self, task: sqlite3.Row) -> None:
+        t = self.ticket(task["ticket_id"])
+        stage = task["stage"]
+        if stage != "check" and t["agent"] == "claude" and not os.environ.get("ANTHROPIC_API_KEY"):
+            raise LaunchBlocked(
+                "ANTHROPIC_API_KEY is not set. It is the one secret workers get: "
+                "name the credit that pays for it, export it, then run again."
+            )
+
+        run_dir = Path(task["run_dir"])
+        if run_dir.exists():
+            shutil.rmtree(run_dir)
+        repo_dir, task_dir, out_dir = run_dir / "repo", run_dir / "task", run_dir / "out"
+        task_dir.mkdir(parents=True)
+        out_dir.mkdir()
+
+        start_sha = t["base_sha"] if stage in ("spec", "build") else t["head_sha"]
+        gitops.clone(Path(t["repo"]), repo_dir, start_sha)
+
+        meta = {
+            "ticket": t["id"],
+            "stage": stage,
+            "attempt": task["attempt"],
+            "profile": task["profile"],
+            "title": t["title"],
+        }
+        (task_dir / "meta.json").write_text(json.dumps(meta, indent=2))
+        spec_text = Path(t["spec_path"]).read_text() if t["spec_path"] else ""
+        common = {"TICKET_ID": t["id"], "TITLE": t["title"]}
+        if stage == "spec":
+            prompt = prompts.render(
+                "spec",
+                **common,
+                BRIEF=Path(t["brief_path"]).read_text(),
+                FEEDBACK=prompts.feedback_block(task["feedback"]),
+            )
+        elif stage == "build":
+            prompt = prompts.render(
+                "build",
+                **common,
+                SPEC=spec_text,
+                ATTEMPT=task["attempt"],
+                MAX_ATTEMPTS=self.cfg["max_build_attempts"],
+                FEEDBACK=prompts.feedback_block(task["feedback"]),
+            )
+        elif stage == "verify":
+            prompt = prompts.render("verify", **common, SPEC=spec_text)
+        else:  # check: the driver's own re-run of the Done-when commands
+            prompt = None
+            (task_dir / "checks.txt").write_text("\n".join(specmod.parse(spec_text).done_when) + "\n")
+        if prompt is not None:
+            (task_dir / "prompt.md").write_text(prompt)
+
+        env = {"TASK_MAX_TURNS": str(self.cfg["max_turns"])}
+        pass_env: list[str] = []
+        if stage != "check":
+            if t["agent"] == "fake":
+                shutil.copy(FAKE_AGENT, task_dir / "agent.sh")
+                os.chmod(task_dir / "agent.sh", 0o755)
+                env["FACTORY_AGENT"] = "script"
+            else:
+                env["TASK_MODEL"] = STAGE_MODEL[stage]
+                pass_env = ["ANTHROPIC_API_KEY"]
+
+        _open_perms(run_dir)
+        name = self.ex.launch(
+            task["id"],
+            task["profile"],
+            "check" if stage == "check" else "run",
+            repo_dir,
+            task_dir,
+            out_dir,
+            env,
+            pass_env,
+        )
+        self.set_task(task["id"], state="running", container=name, started_at=db.now(), start_sha=start_sha)
+        self.log(f"▶ started ({self.mem(task['profile'])})", ticket=t["id"], task=task["id"])
+
+    # ----- reaping and classifying -----
+
+    def reap(self, task: sqlite3.Row) -> None:
+        try:
+            res = self.ex.poll(task["container"])
+        except ExecutorError as e:
+            self.set_task(task["id"], ended_at=db.now())
+            return self.infra_failure(self.task(task["id"]), "lost", str(e))
+        if res is None:
+            return
+        exit_code, oom = res
+        run_dir = Path(task["run_dir"])
+        out = run_dir / "out"
+        self.ex.save_logs(task["container"], run_dir / "container.log")
+        self.ex.remove(task["container"])
+
+        cost = turns = None
+        try:
+            r = json.loads((out / "result.json").read_text())
+            cost, turns = r.get("total_cost_usd"), r.get("num_turns")
+        except (OSError, ValueError, AttributeError):
+            pass
+        limit = self.limit(task["profile"])
+        try:
+            peak = int((out / "memory_peak").read_text().strip())
+        except (OSError, ValueError):
+            peak = limit if oom else None  # killed before it could record: it reached the limit
+        self.set_task(
+            task["id"],
+            ended_at=db.now(),
+            exit_code=exit_code,
+            oom=int(oom),
+            cost_usd=cost,
+            turns=turns,
+            peak_mem_bytes=peak,
+            mem_limit_bytes=limit,
+        )
+        task = self.task(task["id"])
+        finished = (out / "exit_code").exists()
+
+        if oom and task["stage"] in AGENT_STAGES and finished and exit_code == 0:
+            # A process inside was killed (often a test run), but the agent carried on and finished.
+            # Keep the result: the driver's own checks and the verifier still judge it.
+            self.add_note(task["id"], "oom_survived")
+            self.log(
+                "⚠️ a process was killed for memory, but the task finished: result kept, "
+                "the next attempt of this stage starts on heavy",
+                ticket=task["ticket_id"],
+                task=task["id"],
+            )
+            oom = False
+        if oom:
+            self.infra_failure(
+                task, "oom", f"out of memory on the {task['profile']} profile ({self.mem(task['profile'])})"
+            )
+        elif not finished:
+            self.infra_failure(
+                task, "startup", "container stopped before the task ran:\n" + _tail(run_dir / "container.log", 12)
+            )
+        else:
+            getattr(self, f"on_{task['stage']}")(task, exit_code)
+
+        # A clone is only worth keeping when it holds a failed attempt's code, for debugging.
+        task = self.task(task["id"])
+        if not (task["stage"] == "build" and task["failure_kind"] == "agent"):
+            self.drop_clone(task)
+
+    def pass_task(self, task: sqlite3.Row, detail: str | None = None) -> None:
+        self.set_task(task["id"], state="passed", failure_detail=detail)
+        self.log("✓ passed" + (f": {detail}" if detail else ""), ticket=task["ticket_id"], task=task["id"])
+
+    def agent_failure(self, task: sqlite3.Row, detail: str, extra: str = "") -> None:
+        tid = task["ticket_id"]
+        self.set_task(task["id"], state="failed", failure_kind="agent", failure_detail=detail)
+        self.log(f"✗ agent failure: {detail}", ticket=tid, task=task["id"])
+        stage = task["stage"]
+        if stage == "spec":
+            if task["attempt"] < MAX_SPEC_ATTEMPTS:
+                self.new_task(tid, "spec", task["attempt"] + 1, feedback=f"{detail}\n{extra}".strip())
+            else:
+                self.needs_human(tid, f"spec stage failed {task['attempt']} times; last: {detail}")
+        elif stage == "build":
+            self.retry_build(tid, f"{detail}\n{extra}".strip(), reason=detail)
+        elif stage == "verify":
+            runs = self.conn.execute(
+                "SELECT COUNT(*) FROM tasks WHERE ticket_id = ? AND stage = 'verify' AND attempt = ?"
+                " AND failure_kind = 'agent'",
+                (tid, task["attempt"]),
+            ).fetchone()[0]
+            if runs < MAX_VERIFY_RUNS:
+                self.new_task(tid, "verify", task["attempt"])
+            else:
+                self.needs_human(tid, f"the verification agent failed {runs} times; last: {detail}")
+
+    def infra_failure(self, task: sqlite3.Row, kind: str, detail: str) -> None:
+        tid = task["ticket_id"]
+        self.set_task(task["id"], state="failed", failure_kind=f"infra:{kind}", failure_detail=detail)
+        self.log(f"✗ infrastructure: {detail.splitlines()[0]} (not counted as an attempt)", ticket=tid, task=task["id"])
+        if kind == "oom":
+            if task["profile"] == "standard":
+                self.log("re-queueing on the heavy profile", ticket=tid, task=task["id"])
+                self.new_task(
+                    tid,
+                    task["stage"],
+                    task["attempt"],
+                    profile="heavy",
+                    feedback=task["feedback"],
+                    infra_retries=task["infra_retries"],
+                )
+            else:  # the same task under the same limit would be killed again
+                self.needs_human(
+                    tid,
+                    f"{task['id']} ran out of memory on the largest profile "
+                    f"({self.mem(task['profile'])}); give it more memory or split the work",
+                )
+        elif task["infra_retries"] < MAX_INFRA_RETRIES:
+            self.new_task(
+                tid,
+                task["stage"],
+                task["attempt"],
+                profile=task["profile"],
+                feedback=task["feedback"],
+                infra_retries=task["infra_retries"] + 1,
+            )
+        else:
+            self.needs_human(tid, f"{task['id']}: repeated infrastructure failure ({kind})")
+
+    def retry_build(self, ticket_id: str, feedback: str, reason: str) -> None:
+        done = (
+            self.conn.execute(
+                "SELECT MAX(attempt) FROM tasks WHERE ticket_id = ? AND stage = 'build'", (ticket_id,)
+            ).fetchone()[0]
+            or 0
+        )
+        if done < self.cfg["max_build_attempts"]:
+            self.set_ticket(ticket_id, state="build")
+            self.new_task(ticket_id, "build", done + 1, feedback=feedback)
+        else:
+            self.needs_human(ticket_id, f"build failed after {done} attempts; last: {reason}")
+
+    def needs_human(self, ticket_id: str, note: str) -> None:
+        self.set_ticket(ticket_id, state="needs_human", note=note)
+        path = report.write(self.conn, ticket_id)
+        self.log(f"🔴 needs a human: {note}. Report: {path}", ticket=ticket_id)
+
+    # ----- stage handlers -----
+
+    def on_spec(self, task: sqlite3.Row, code: int) -> None:
+        out = Path(task["run_dir"]) / "out"
+        if code != 0:
+            return self.agent_failure(task, f"agent exited {code}", _tail(out / "stderr.log", 20))
+        p = out / "spec.md"
+        if not p.exists():
+            return self.agent_failure(task, "no /out/spec.md was written")
+        text = p.read_text()
+        try:
+            parsed = specmod.parse(text)
+        except specmod.SpecError as e:
+            return self.agent_failure(task, f"the spec does not parse: {e}")
+        dest = RUNS / task["ticket_id"] / "spec.md"
+        dest.write_text(text)
+        self.pass_task(task, f"{len(parsed.criteria)} criteria, {len(parsed.done_when)} check(s)")
+        self.set_ticket(task["ticket_id"], spec_path=str(dest), state="gate1")
+        self.log(f"⏸ Gate 1: read {dest}, then `factory approve {task['ticket_id']}`", ticket=task["ticket_id"])
+
+    def on_build(self, task: sqlite3.Row, code: int) -> None:
+        t = self.ticket(task["ticket_id"])
+        run_dir = Path(task["run_dir"])
+        out, repo_dir = run_dir / "out", run_dir / "repo"
+        if code != 0:
+            return self.agent_failure(task, f"agent exited {code}", _tail(out / "stderr.log", 20))
+        try:
+            report.load_agent_report(out / "report.json")
+        except ValueError as e:
+            return self.agent_failure(task, f"missing or invalid /out/report.json ({e})")
+
+        auto_commit = False
+        if gitops.dirty(repo_dir):
+            gitops.commit_all(repo_dir, f"{t['id']}: changes the agent left uncommitted")
+            auto_commit = True
+        head = gitops.head(repo_dir)
+        if head == t["base_sha"]:
+            return self.agent_failure(task, "no changes were made")
+        try:
+            gitops.collect(Path(t["repo"]), repo_dir, t["branch"])
+        except gitops.GitError as e:
+            self.set_task(task["id"], state="failed", failure_kind="infra:collect", failure_detail=str(e))
+            return self.needs_human(t["id"], f"could not bring the commits into your repo: {e}")
+
+        if auto_commit:
+            self.add_note(task["id"], "auto_commit")
+        self.set_ticket(t["id"], head_sha=head)
+        self.pass_task(task, f"head {head[:7]}" + (", auto-committed" if auto_commit else ""))
+        self.new_task(t["id"], "check", task["attempt"])
+
+    def on_check(self, task: sqlite3.Row, code: int) -> None:
+        p = Path(task["run_dir"]) / "out" / "checks.json"
+        try:
+            checks = json.loads(p.read_text())
+        except (OSError, ValueError) as e:
+            return self.infra_failure(task, "checks", f"checks.json unreadable: {e}")
+        failed = [c for c in checks if c["exit"] != 0]
+        tid = task["ticket_id"]
+        if not failed:
+            self.pass_task(task, f"{len(checks)} command(s) exit 0")
+            return self.new_task(tid, "verify", task["attempt"])
+        detail = "; ".join(f"`{c['cmd']}` exit {c['exit']}" for c in failed)
+        self.set_task(task["id"], state="failed", failure_kind="checks_failed", failure_detail=detail)
+        self.log(f"✗ checks failed: {detail}", ticket=tid, task=task["id"])
+        feedback = "The Done-when checks failed when the driver re-ran them:\n\n" + "\n\n".join(
+            f"$ {c['cmd']}  (exit {c['exit']})\n{c['output'][-2000:]}" for c in failed
+        )
+        self.retry_build(tid, feedback, reason=f"checks failed: {detail}")
+
+    def on_verify(self, task: sqlite3.Row, code: int) -> None:
+        t = self.ticket(task["ticket_id"])
+        out = Path(task["run_dir"]) / "out"
+        if code != 0:
+            return self.agent_failure(task, f"verification agent exited {code}", _tail(out / "stderr.log", 20))
+        spec = specmod.parse(Path(t["spec_path"]).read_text())
+        try:
+            verdict = report.load_verdict(out / "verdict.json", len(spec.criteria))
+        except ValueError as e:
+            return self.agent_failure(task, f"missing or invalid /out/verdict.json ({e})")
+        fails = [c for c in verdict["criteria"] if c["result"] == "fail"]
+        blocked = [c for c in verdict["criteria"] if c["result"] == "blocked"]
+        if fails:
+            nums = ", ".join(str(c["n"]) for c in fails)
+            self.set_task(task["id"], state="failed", failure_kind="verdict_failed", failure_detail=f"criteria {nums}")
+            self.log(f"✗ verification failed criteria {nums}", ticket=t["id"], task=task["id"])
+            feedback = "Independent verification found these acceptance criteria failing:\n\n" + "\n".join(
+                f"- Criterion {c['n']}: {spec.criteria[c['n'] - 1]}\n  Evidence: {c['evidence']}" for c in fails
+            )
+            return self.retry_build(t["id"], feedback, reason=f"verification failed criteria {nums}")
+        note = f"{len(spec.criteria) - len(blocked)}/{len(spec.criteria)} verified"
+        if blocked:
+            note += f", {len(blocked)} blocked"
+        self.pass_task(task, note)
+        self.set_ticket(t["id"], state="gate2")
+        path = report.write(self.conn, t["id"])
+        self.log(f"⏸ Gate 2: report at {path}", ticket=t["id"])
+
+    # ----- the loop -----
+
+    def does_not_fit(self, task: sqlite3.Row) -> None:
+        need = self.limit(task["profile"])
+        self.set_task(
+            task["id"],
+            state="failed",
+            failure_kind="infra:too_big",
+            started_at=db.now(),
+            ended_at=db.now(),
+            failure_detail=f"needs {fmt_mem(need)}, budget {fmt_mem(self.budget)}",
+        )
+        self.needs_human(
+            task["ticket_id"],
+            f"{task['id']} needs {fmt_mem(need)} but the memory budget is "
+            f"{fmt_mem(self.budget)}; give Docker more memory or set memory_budget",
+        )
+
+    def note_wait(self, waiting: tuple | None) -> None:
+        """Say once, not every tick, that the head of the queue is waiting for memory."""
+        if waiting and waiting[0] == "memory":
+            task, used = waiting[1], waiting[2]
+            if self._last_wait != task["id"]:
+                self._last_wait = task["id"]
+                self.log(
+                    f"waiting for memory: needs {fmt_mem(self.limit(task['profile']))}, "
+                    f"{fmt_mem(self.budget - used)} free of {fmt_mem(self.budget)}",
+                    ticket=task["ticket_id"],
+                    task=task["id"],
+                )
+        else:
+            self._last_wait = None
+
+    def run(self, watch: bool = False) -> int:
+        slots = self.cfg["max_concurrent"]
+        self.log(f"driver up: {slots} slots, memory budget {fmt_mem(self.budget)}, image {self.cfg['image']}")
+        blocked = None
+        while True:
+            for task in self.tasks_in("running"):
+                self.reap(task)
+            if blocked is None:
+                launch, too_big, waiting = pick_launchable(
+                    self.tasks_in("ready"),
+                    self.tasks_in("running"),
+                    lambda t: self.limit(t["profile"]),
+                    self.budget,
+                    slots,
+                )
+                for task in too_big:
+                    self.does_not_fit(task)
+                for task in launch:
+                    try:
+                        self.launch(task)
+                    except LaunchBlocked as e:
+                        blocked = str(e)
+                        self.log(f"⛔ not launching more tasks: {blocked}")
+                        break
+                    except (gitops.GitError, ExecutorError, specmod.SpecError, OSError) as e:
+                        self.set_task(task["id"], started_at=db.now(), ended_at=db.now())
+                        self.drop_clone(task)
+                        self.infra_failure(self.task(task["id"]), "launch", str(e))
+                self.note_wait(waiting)
+            running = len(self.tasks_in("running"))
+            ready = len(self.tasks_in("ready"))
+            if running == 0 and (ready == 0 or blocked):
+                gates = self.conn.execute("SELECT id FROM tickets WHERE state IN ('gate1', 'gate2')").fetchall()
+                if watch and gates and not blocked:
+                    time.sleep(3)
+                    continue
+                stuck = self.conn.execute("SELECT id FROM tickets WHERE state = 'needs_human'").fetchall()
+                self.log(
+                    f"idle. waiting on you: {', '.join(r['id'] for r in gates) or 'none'} · "
+                    f"needs a human: {', '.join(r['id'] for r in stuck) or 'none'}"
+                )
+                return 2 if blocked else 0
+            time.sleep(2)
