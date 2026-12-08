@@ -26,7 +26,9 @@ def fmt_mem(n: int | None) -> str:
         return "—"
     if n >= 1024**3:
         return f"{n / 1024**3:.1f} GiB"
-    return f"{n / 1024**2:.0f} MiB"
+    if n >= 1024**2:
+        return f"{n / 1024**2:.0f} MiB"
+    return f"{n / 1024:.0f} KiB"  # run folders after a fake-agent run are this small
 
 
 def pick_launchable(

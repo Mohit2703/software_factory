@@ -13,6 +13,8 @@ bin/factory status         # slots, queue, what's waiting on you
 bin/factory approve ENG-123   # Gate 1 (spec) or Gate 2 (report)
 bin/factory report ENG-123    # the completion report; no id = digest of all tickets
 bin/factory logs ENG-123.build-2
+bin/factory prune --dry-run   # after PRs merge: see what would be cleaned up
+bin/factory prune             # then do it
 ```
 
 Pipeline per ticket: `spec → Gate 1 → build → check → verify → Gate 2`.
@@ -32,6 +34,35 @@ Pipeline per ticket: `spec → Gate 1 → build → check → verify → Gate 2`
 | a process OOMs but the task still finishes | no | result kept and flagged; that stage starts on heavy next time |
 | container/launch error | no | one retry, then needs a human |
 | `max_build_attempts` used up | — | needs a human; report written anyway |
+
+### After the PR merges: `factory prune`
+
+The driver never hears about a merge, so Gate 2 can't clean up the branch. While tickets run,
+each clone is deleted as soon as its task finishes (a failed build's clone is kept until Gate 2
+or reject). `prune` handles what is left:
+
+| ticket | what prune does |
+|--------|-----------------|
+| approved, and its branch is now in the base | marks it `merged`, deletes the **local** branch |
+| merged or rejected, older than `--keep-days` (7) | deletes its run folder except `brief.md`, `spec.md`, `report.md`; notes this in the report |
+| rejected | branch kept unless `--rejected-branches` (the log prints the commit to recover it) |
+| anything else (at a gate, needs a human, running) | untouched |
+
+It also removes stopped or orphaned containers launched from this state root (other state
+roots' containers are left alone).
+
+- **Which base:** `origin/HEAD`, else `origin/main` / `origin/master`, else the ticket's base
+  ref, else local `main` / `master`; `--into REF` overrides. It fetches origin first
+  (`--no-fetch` to skip).
+- **How "merged" is decided:** merge commit (ancestry), squash (a probe commit of the branch's
+  tree compared with `git cherry`; leaves one unreferenced object for `git gc`), or rebase
+  (every commit has an equivalent). Commits pushed after Gate 2 count if the local branch is
+  an ancestor of `origin/<branch>` and that was merged.
+- **Never deleted:** a branch checked out in any worktree, a branch that moved since it was
+  checked (compare-and-delete), and the remote branch (GitHub or you delete that).
+- **Known miss:** review fixes pushed from elsewhere *and* the remote branch auto-deleted on
+  merge: the local tip no longer matches the squash, so the ticket stays `approved`. Delete
+  the branch by hand.
 
 ### Memory
 
@@ -71,7 +102,8 @@ logs as a build artifact for 7 days.
 
 ```sh
 python3 -m unittest discover -s tests -t .          # parser, loaders, cross-checks
-tests/e2e.sh /tmp/factory-e2e                        # 5 tickets, 2 slots, fake agent, no model calls
+tests/e2e.sh /tmp/factory-e2e                        # 7 tickets, 2 slots, fake agent, no model calls
+tests/e2e_prune.sh /tmp/factory-e2e                  # then: squash-merge one on an origin, prune, 12 checks
 ```
 
 The e2e runs 7 tickets on 2 slots and ends with 14 pass/fail assertions. It covers: spec stage

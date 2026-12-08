@@ -17,7 +17,7 @@ CREATE TABLE IF NOT EXISTS tickets (
   agent       TEXT NOT NULL,          -- claude | fake
   brief_path  TEXT,
   spec_path   TEXT,
-  state       TEXT NOT NULL,          -- spec gate1 build gate2 approved rejected needs_human
+  state       TEXT NOT NULL,          -- spec gate1 build gate2 approved merged rejected needs_human
   head_sha    TEXT,
   note        TEXT,
   created_at  REAL NOT NULL,
@@ -68,7 +68,10 @@ def connect(path: Path = DB_PATH) -> sqlite3.Connection:
     return conn
 
 
-MIGRATIONS = {"tasks": {"peak_mem_bytes": "INTEGER", "mem_limit_bytes": "INTEGER"}}
+MIGRATIONS = {
+    "tasks": {"peak_mem_bytes": "INTEGER", "mem_limit_bytes": "INTEGER"},
+    "tickets": {"merged_at": "REAL", "pruned_at": "REAL"},  # set by `factory prune`
+}
 
 
 def _migrate(conn: sqlite3.Connection) -> None:

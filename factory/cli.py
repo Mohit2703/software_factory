@@ -10,6 +10,7 @@ from . import spec as specmod
 from .driver import Driver
 from .executor import ExecutorError
 from .gitops import GitError
+from .prune import prune
 from .resources import fmt_mem
 
 
@@ -98,6 +99,12 @@ def main(argv: list[str] | None = None) -> int:
     lg.add_argument("task")
     rp = sub.add_parser("report", help="completion report for a ticket, or a digest of all")
     rp.add_argument("ticket", nargs="?")
+    pr = sub.add_parser("prune", help="after merging: mark merged tickets, delete their branches and old run folders")
+    pr.add_argument("--keep-days", type=float, default=7, help="days to keep run folders after merge or reject (7)")
+    pr.add_argument("--dry-run", action="store_true", help="say what would be removed, change nothing")
+    pr.add_argument("--no-fetch", action="store_true", help="don't fetch origin first; use local refs")
+    pr.add_argument("--into", help="ref to check merges against (default origin/HEAD, else the ticket's base)")
+    pr.add_argument("--rejected-branches", action="store_true", help="also delete branches of rejected tickets")
 
     args = p.parse_args(argv)
     conn = db.connect()
@@ -116,12 +123,17 @@ def main(argv: list[str] | None = None) -> int:
         elif args.cmd == "logs":
             print(_logs(conn, args.task))
         elif args.cmd == "report":
-            if args.ticket:
+            t = drv.ticket(args.ticket) if args.ticket else None
+            if t is not None and t["pruned_at"]:  # its outputs are gone; the saved report is the record
+                print((config.RUNS / args.ticket / "report.md").read_text())
+            elif args.ticket:
                 path = report.write(conn, args.ticket)
                 print(path.read_text())
                 print(f"(saved to {path})", file=sys.stderr)
             else:
                 print(report.digest(conn))
+        elif args.cmd == "prune":
+            return prune(drv, args.keep_days, args.dry_run, not args.no_fetch, args.into, args.rejected_branches)
     except (ValueError, KeyError, GitError, specmod.SpecError, FileNotFoundError) as e:
         print(f"factory: {e}", file=sys.stderr)
         return 1

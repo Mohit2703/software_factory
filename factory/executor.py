@@ -7,6 +7,8 @@ import re
 import subprocess
 from pathlib import Path
 
+from .config import STATE_ROOT
+
 SECURITY = [
     "--cap-drop=ALL",
     "--cap-add=NET_ADMIN",
@@ -66,6 +68,8 @@ class LocalDocker:
             name,
             "--label",
             "factory=1",
+            "--label",
+            f"factory.state={STATE_ROOT}",  # so prune never touches another state root's containers
             *SECURITY,
             *self._limits(profile),
             "-v",
@@ -101,3 +105,19 @@ class LocalDocker:
 
     def remove(self, name: str) -> None:
         subprocess.run(["docker", "rm", "-f", name], capture_output=True)
+
+    def containers(self) -> list[dict]:
+        """Every factory container on this Docker host: name, running, and which state root launched it."""
+        p = subprocess.run(
+            ["docker", "ps", "-a", "--filter", "label=factory=1", "--format", "{{json .}}"],
+            capture_output=True,
+            text=True,
+        )
+        if p.returncode:
+            raise ExecutorError(f"cannot list containers: {p.stderr.strip()}")
+        out = []
+        for line in p.stdout.splitlines():
+            c = json.loads(line)
+            labels = dict(kv.split("=", 1) for kv in c.get("Labels", "").split(",") if "=" in kv)
+            out.append({"name": c["Names"], "running": c["State"] == "running", "state": labels.get("factory.state")})
+        return out

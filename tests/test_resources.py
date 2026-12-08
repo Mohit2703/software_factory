@@ -28,6 +28,7 @@ class TestParseMem(unittest.TestCase):
         self.assertEqual(fmt_mem(STD), "2.5 GiB")
         self.assertEqual(fmt_mem(412 * 1024**2), "412 MiB")
         self.assertEqual(fmt_mem(None), "—")
+        self.assertEqual(fmt_mem(90 * 1024), "90 KiB")
 
 
 class TestPickLaunchable(unittest.TestCase):

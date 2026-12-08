@@ -198,6 +198,8 @@ def _status_line(t: sqlite3.Row) -> str:
         return "✅ ready for Gate 2"
     if state == "approved":
         return "✅ approved at Gate 2"
+    if state == "merged":
+        return "✅ merged"
     if state == "needs_human":
         return f"🔴 needs a human: {t['note']}"
     if state == "rejected":

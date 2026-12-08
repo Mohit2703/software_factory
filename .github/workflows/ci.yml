@@ -72,3 +72,6 @@ jobs:
             ${{ runner.temp }}/e2e/state/runs/*/*/out/
           if-no-files-found: ignore
           retention-days: 7
+      # After the upload: prune deletes some of the run folders kept above.
+      - name: Prune after a merge
+        run: tests/e2e_prune.sh "$RUNNER_TEMP/e2e"
