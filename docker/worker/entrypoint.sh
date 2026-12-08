@@ -12,6 +12,11 @@ else
   /usr/local/bin/init-firewall.sh
 fi
 
+# Files the worker writes in its run directory must stay writable by the driver on the host.
+# On Linux the worker's uid (1000) differs from the host user's, and nothing maps ownership
+# the way Docker Desktop does, so without this the driver cannot commit or clean up.
+umask 0000
+
 drop=(setpriv --reuid=worker --regid=worker --init-groups
       --inh-caps=-all --bounding-set=-all --no-new-privs
       env HOME=/home/worker USER=worker LOGNAME=worker)

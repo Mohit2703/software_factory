@@ -22,7 +22,12 @@ check "/workspace writable" bash -c 'touch /workspace/.probe && rm /workspace/.p
 
 refute "blocked: https://example.com"       curl -sS -m 5 -o /dev/null https://example.com
 refute "blocked: https://github.com"        curl -sS -m 5 -o /dev/null https://github.com
-refute "blocked: DNS to 8.8.8.8"            dig +time=2 +tries=1 @8.8.8.8 example.com
+# DNS is allowed only to the configured resolver, so test one the container is not using.
+outside=""
+for r in 8.8.8.8 1.1.1.1 9.9.9.9; do
+  grep -q "^nameserver $r\$" /etc/resolv.conf || { outside=$r; break; }
+done
+refute "blocked: DNS to $outside (not our resolver)" dig +time=2 +tries=1 "@$outside" example.com
 refute "blocked: plain HTTP to allowed host" curl -sS -m 5 -o /dev/null http://registry.npmjs.org
 code=$(curl -sS -m 10 -o /dev/null -w '%{http_code}' https://api.anthropic.com 2>/dev/null || true)
 if [[ -n "$code" && "$code" != "000" ]]; then pass "allowed: api.anthropic.com (HTTP $code)"; else fail "allowed: api.anthropic.com"; fi

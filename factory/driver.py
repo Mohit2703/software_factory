@@ -136,7 +136,11 @@ class Driver:
         if not repo.exists():
             return 0
         size = _dir_size(repo)
-        shutil.rmtree(repo, ignore_errors=True)
+        try:
+            shutil.rmtree(repo)
+        except OSError as e:  # say so: a silent failure here would fill the disk unnoticed
+            self.log(f"could not remove clone {repo}: {e}", ticket=task["ticket_id"], task=task["id"])
+            return 0
         return size
 
     def cleanup_ticket(self, ticket_id: str) -> None:

@@ -64,6 +64,11 @@ Real runs need `ANTHROPIC_API_KEY` exported; the driver refuses to launch withou
 
 ### Tests
 
+CI (`.github/workflows/ci.yml`) runs on every pull request and on `main`: pre-commit
+(ruff, ruff-format, shellcheck, file checks), unit tests on Python 3.10 and 3.14, and the
+worker image build + selftest + end-to-end run on Linux. The e2e job keeps reports and
+logs as a build artifact for 7 days.
+
 ```sh
 python3 -m unittest discover -s tests -t .          # parser, loaders, cross-checks
 tests/e2e.sh /tmp/factory-e2e                        # 5 tickets, 2 slots, fake agent, no model calls
