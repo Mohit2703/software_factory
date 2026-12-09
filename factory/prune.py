@@ -1,6 +1,6 @@
 """`factory prune`: clean up after tickets that are finished.
 
-The driver never hears about a merge on GitHub, so this checks for it. A ticket approved at Gate 2
+The driver never hears about a merge on GitHub, so this checks for it. A ticket approved
 whose branch is now in the base branch (merged, squashed or rebased) becomes `merged` and loses its
 local branch. Merged and rejected tickets, once older than --keep-days, lose their run folders
 except the spec, brief and report. Leftover containers from this state root are removed.
@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import shutil
 import sqlite3
+import subprocess
 import time
 from pathlib import Path
 
@@ -187,18 +188,26 @@ class Pruner:
     def prune_containers(self) -> None:
         try:
             containers = self.drv.ex.containers()
+            networks = self.drv.ex.networks()
         except ExecutorError as e:
             self.warn(f"skipped containers: {e}")
             return
-        live = {r["container"] for r in self.conn.execute("SELECT container FROM tasks WHERE state = 'running'")}
+        running = self.conn.execute("SELECT id, container FROM tasks WHERE state = 'running'").fetchall()
+        live_names = {r["container"] for r in running}
+        live_tasks = {r["id"] for r in running}  # a running task's services and network carry its id
         mine = str(STATE_ROOT)
         for c in containers:
-            if c["name"] in live:
+            if c["name"] in live_names or c["task"] in live_tasks:
                 continue
             if c["state"] == mine or (c["state"] is None and not c["running"]):
                 self.say(f"removing leftover container {c['name']}{' (running)' if c['running'] else ''}")
                 if not self.dry_run:
                     self.drv.ex.remove(c["name"])
+        for n in networks:
+            if n["state"] == mine and n["task"] not in live_tasks:
+                self.say(f"removing leftover network {n['name']}")
+                if not self.dry_run:
+                    subprocess.run(["docker", "network", "rm", n["name"]], capture_output=True)
 
     def run(self) -> int:
         self.detect_merges()

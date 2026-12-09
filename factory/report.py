@@ -161,6 +161,11 @@ def fmt_cost(cost: float | None) -> str:
     return "—" if cost is None else f"${cost:.2f}"
 
 
+def on_plan(task) -> bool:
+    """Ran on a Claude plan token: Claude Code still reports an API-equivalent cost, but nothing is billed."""
+    return "plan_auth" in json.loads(task["notes"] or "[]")
+
+
 def cell(text: str, limit: int = 160) -> str:
     text = " ".join(str(text).split()).replace("|", "\\|")
     return text if len(text) <= limit else text[: limit - 1] + "…"
@@ -195,9 +200,9 @@ def outcome(task: sqlite3.Row) -> str:
 def _status_line(t: sqlite3.Row) -> str:
     state = t["state"]
     if state == "gate2":
-        return "✅ ready for Gate 2"
+        return "✅ verified, approving"
     if state == "approved":
-        return "✅ approved at Gate 2"
+        return "✅ approved (verified; no human gate)"
     if state == "merged":
         return "✅ merged"
     if state == "needs_human":
@@ -340,7 +345,7 @@ def build(conn: sqlite3.Connection, ticket_id: str) -> str:
         dur = (x["ended_at"] - x["started_at"]) if x["started_at"] and x["ended_at"] else None
         L.append(
             f"| {x['id']} | {outcome(x)} | {x['profile']} | {fmt_peak(x)} | {fmt_duration(dur)} "
-            f"| {fmt_cost(x['cost_usd'])} |"
+            f"| {fmt_cost(x['cost_usd'])}{' (plan)' if on_plan(x) else ''} |"
         )
     started = [x["started_at"] for x in tasks if x["started_at"]]
     ended = [x["ended_at"] for x in tasks if x["ended_at"]]
@@ -351,6 +356,12 @@ def build(conn: sqlite3.Connection, ticket_id: str) -> str:
         f"Build attempts: {final_attempt or 0} · tasks: {len(tasks)} · wall time: {fmt_duration(wall)} · "
         f"model cost: {fmt_cost(sum(costs)) if costs else '—'} · agent: {t['agent']}"
     )
+    if any(on_plan(x) for x in tasks):
+        L.append("")
+        L.append(
+            "Costs marked (plan) are Claude Code's API-equivalent estimate. Those tasks ran on a Claude plan "
+            "token: they count against the plan's usage limits and were not billed per call."
+        )
     L.append("")
     return "\n".join(L)
 

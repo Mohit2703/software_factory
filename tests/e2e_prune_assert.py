@@ -34,13 +34,13 @@ left = sorted(p.name for p in (runs / "fail-1").iterdir())
 check("rejected ticket's run folder is pruned too", left == ["report.md", "spec.md"], str(left))
 check("rejected ticket's branch is kept without --rejected-branches", branch("factory/fail-1"))
 
-waiting = [i for i, r in t.items() if r["state"] == "gate2"]
+waiting = [i for i, r in t.items() if r["state"] == "approved"]
 untouched = all(r["pruned_at"] is None and any((runs / i).glob(f"{i}.verify-*")) for i, r in t.items() if i in waiting)
-check(f"tickets still at Gate 2 are untouched ({len(waiting)})", waiting and untouched)
+check(f"approved tickets not yet merged are untouched ({len(waiting)})", waiting and untouched)
 oh = t["oomheavy-1"]
 check("needs_human ticket is untouched", oh["pruned_at"] is None and any((runs / "oomheavy-1").glob("*.build-*")))
-gate2_branches = [i for i in waiting if not branch(f"factory/{i}")]
-check("branches of unmerged tickets are kept", not gate2_branches, str(gate2_branches))
+unmerged_branches = [i for i in waiting if not branch(f"factory/{i}")]
+check("branches of unmerged tickets are kept", not unmerged_branches, str(unmerged_branches))
 
 names = subprocess.run(
     ["docker", "ps", "-a", "--filter", "label=factory=1", "--format", "{{.Names}}"], capture_output=True, text=True

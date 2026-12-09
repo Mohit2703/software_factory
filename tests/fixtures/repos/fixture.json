@@ -1,0 +1,12 @@
+{
+  "match": ["example.invalid/factory-fixture"],
+  "setup": ["echo setup-ran > /tmp/setup-marker"],
+  "env": {"CACHE_HOST": "cache"},
+  "services": [
+    {"name": "cache", "image": "redis:7.2-alpine", "port": 6379, "memory": "64m", "ready": ["redis-cli", "ping"]}
+  ],
+  "service_stages": ["check"],
+  "prompt_notes": "Fixture repo for the factory's own tests.",
+  "checks": ["test \"$(cat /tmp/setup-marker)\" = setup-ran"],
+  "notes": "Used by tests/e2e_services.sh: a service the worker must reach, while the internet stays blocked."
+}

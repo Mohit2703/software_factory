@@ -37,6 +37,16 @@ for r in "${resolvers[@]}"; do
   iptables -A OUTPUT -p tcp -d "$r" --dport 53 -j ACCEPT
 done
 iptables -A OUTPUT -p tcp --dport 443 -m set --match-set factory-allowed dst -j ACCEPT
+# The task's own service containers (Postgres and so on), by name and port, on its private
+# network. Resolved through Docker's embedded DNS, so only containers on that network match.
+for hp in ${FACTORY_ALLOW_TCP:-}; do
+  host=${hp%:*}; port=${hp##*:}
+  [[ "$port" =~ ^[0-9]+$ && "$host" != "$hp" ]] || { log "bad FACTORY_ALLOW_TCP entry: $hp"; exit 1; }
+  ip=$(getent ahostsv4 "$host" | awk 'NR==1 {print $1}')
+  [[ -n "$ip" ]] || { log "service $host does not resolve"; exit 1; }
+  iptables -A OUTPUT -p tcp -d "$ip" --dport "$port" -j ACCEPT
+  log "allow service $host ($ip) on $port"
+done
 iptables -A OUTPUT -j REJECT --reject-with icmp-admin-prohibited
 iptables -P INPUT DROP; iptables -P FORWARD DROP; iptables -P OUTPUT DROP
 

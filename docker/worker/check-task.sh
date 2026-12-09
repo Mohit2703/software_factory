@@ -4,6 +4,7 @@
 # trusting the agent's claim that tests pass. No model credential is involved.
 set -uo pipefail
 cd /workspace || { echo "[task] /workspace is missing" >&2; exit 2; }
+/usr/local/bin/task-setup.sh || exit $?
 results=/tmp/checks.json
 echo '[]' > "$results"
 while IFS= read -r cmd || [[ -n "$cmd" ]]; do

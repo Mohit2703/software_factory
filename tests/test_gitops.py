@@ -1,9 +1,11 @@
 """Merge detection for `factory prune`, against real git repositories in a temp folder."""
 
+import os
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from factory import gitops
 
@@ -85,3 +87,30 @@ class MergeDetection(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestIdentity(unittest.TestCase):
+    def test_reads_the_repos_own_author_and_exports_it(self):
+        d = Path(tempfile.mkdtemp())
+        subprocess.run(["git", "init", "-q", str(d)], check=True)
+        subprocess.run(["git", "config", "user.name", "Real Person"], cwd=d, check=True)
+        subprocess.run(["git", "config", "user.email", "real@example.com"], cwd=d, check=True)
+        who = gitops.identity(d)
+        self.assertEqual(who, ("Real Person", "real@example.com"))
+        env = gitops.identity_env(who)
+        self.assertEqual(env["GIT_AUTHOR_EMAIL"], "real@example.com")
+        self.assertEqual(env["GIT_COMMITTER_EMAIL"], "real@example.com")
+        self.assertEqual(gitops.identity_env(None), {})
+
+    def test_driver_commit_uses_the_given_identity(self):
+        d = Path(tempfile.mkdtemp())
+        subprocess.run(["git", "init", "-q", str(d)], check=True)
+        (d / "a.txt").write_text("x")
+        # a commit in progress (e.g. under a pre-commit hook) exports GIT_AUTHOR_*; they would mask the identity
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("GIT_AUTHOR_", "GIT_COMMITTER_"))}
+        with mock.patch.dict(os.environ, env, clear=True):
+            gitops.commit_all(d, "m", ("Real Person", "real@example.com"))
+        out = subprocess.run(
+            ["git", "log", "-1", "--format=%an <%ae> %cn <%ce>"], cwd=d, capture_output=True, text=True
+        )
+        self.assertEqual(out.stdout.strip(), "Real Person <real@example.com> Real Person <real@example.com>")

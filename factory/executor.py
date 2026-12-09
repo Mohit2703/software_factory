@@ -24,6 +24,23 @@ class ExecutorError(RuntimeError):
     pass
 
 
+def container_name(task_id: str) -> str:
+    return "factory-" + re.sub(r"[^A-Za-z0-9_.-]", "-", task_id)
+
+
+def _labels(task_id: str) -> list[str]:
+    # factory.state: prune never touches another state root's containers.
+    # factory.task: a task's worker, services and network are found and removed together.
+    return [
+        "--label",
+        "factory=1",
+        "--label",
+        f"factory.state={STATE_ROOT}",
+        "--label",
+        f"factory.task={task_id}",
+    ]
+
+
 class LocalDocker:
     def __init__(self, image: str, profiles: dict):
         self.image = image
@@ -57,8 +74,10 @@ class LocalDocker:
         out_dir: Path,
         env: dict[str, str],
         pass_env: list[str],
+        image: str | None = None,
+        network: str | None = None,
     ) -> str:
-        name = "factory-" + re.sub(r"[^A-Za-z0-9_.-]", "-", task_id)
+        name = container_name(task_id)
         subprocess.run(["docker", "rm", "-f", name], capture_output=True)
         cmd = [
             "docker",
@@ -66,10 +85,7 @@ class LocalDocker:
             "-d",
             "--name",
             name,
-            "--label",
-            "factory=1",
-            "--label",
-            f"factory.state={STATE_ROOT}",  # so prune never touches another state root's containers
+            *_labels(task_id),
             *SECURITY,
             *self._limits(profile),
             "-v",
@@ -83,7 +99,9 @@ class LocalDocker:
             cmd += ["-e", f"{k}={v}"]
         for k in pass_env:  # by name only: the value never appears on a command line
             cmd += ["-e", k]
-        cmd += [self.image, mode]
+        if network:
+            cmd += ["--network", network]
+        cmd += [image or self.image, mode]
         p = subprocess.run(cmd, capture_output=True, text=True)
         if p.returncode:
             raise ExecutorError(f"docker run failed: {p.stderr.strip()}")
@@ -106,6 +124,83 @@ class LocalDocker:
     def remove(self, name: str) -> None:
         subprocess.run(["docker", "rm", "-f", name], capture_output=True)
 
+    def start_services(self, task_id: str, services: list) -> str:
+        """A private network for the task with its service containers on it, reachable by service name.
+
+        Returns the network name. On any failure everything started so far is removed.
+        """
+        net = container_name(task_id) + "-net"
+        self.stop_services(task_id)
+        p = subprocess.run(["docker", "network", "create", *_labels(task_id), net], capture_output=True, text=True)
+        if p.returncode:
+            raise ExecutorError(f"docker network create failed: {p.stderr.strip()}")
+        for svc in services:
+            cmd = [
+                "docker",
+                "run",
+                "-d",
+                "--name",
+                f"{container_name(task_id)}-{svc.name}",
+                *_labels(task_id),
+                "--network",
+                net,
+                "--network-alias",
+                svc.name,
+                f"--memory={svc.memory}",
+                f"--memory-swap={svc.memory}",
+            ]
+            for k, v in svc.env.items():
+                cmd += ["-e", f"{k}={v}"]
+            p = subprocess.run([*cmd, svc.image], capture_output=True, text=True)
+            if p.returncode:
+                self.stop_services(task_id)
+                raise ExecutorError(f"service {svc.name} ({svc.image}) did not start: {p.stderr.strip()}")
+        return net
+
+    def services_ready(self, task_id: str, services: list) -> list[str]:
+        """Names of services whose readiness command does not pass yet."""
+        waiting = []
+        for svc in services:
+            if svc.ready:
+                p = subprocess.run(
+                    ["docker", "exec", f"{container_name(task_id)}-{svc.name}", *svc.ready], capture_output=True
+                )
+                if p.returncode:
+                    waiting.append(svc.name)
+        return waiting
+
+    def stop_services(self, task_id: str) -> None:
+        """Remove the task's service containers and network (the worker is removed by remove())."""
+        p = subprocess.run(
+            ["docker", "ps", "-aq", "--filter", f"label=factory.task={task_id}"], capture_output=True, text=True
+        )
+        worker = container_name(task_id)
+        ids = [i for i in p.stdout.split() if i]
+        for cid in ids:
+            name = (
+                subprocess.run(["docker", "inspect", "--format", "{{.Name}}", cid], capture_output=True, text=True)
+                .stdout.strip()
+                .lstrip("/")
+            )
+            if name != worker:
+                subprocess.run(["docker", "rm", "-f", cid], capture_output=True)
+        subprocess.run(["docker", "network", "rm", worker + "-net"], capture_output=True)
+
+    def networks(self) -> list[dict]:
+        p = subprocess.run(
+            ["docker", "network", "ls", "--filter", "label=factory=1", "--format", "{{json .}}"],
+            capture_output=True,
+            text=True,
+        )
+        if p.returncode:
+            raise ExecutorError(f"cannot list networks: {p.stderr.strip()}")
+        out = []
+        for line in p.stdout.splitlines():
+            n = json.loads(line)
+            labels = dict(kv.split("=", 1) for kv in n.get("Labels", "").split(",") if "=" in kv)
+            out.append({"name": n["Name"], "state": labels.get("factory.state"), "task": labels.get("factory.task")})
+        return out
+
     def containers(self) -> list[dict]:
         """Every factory container on this Docker host: name, running, and which state root launched it."""
         p = subprocess.run(
@@ -119,5 +214,12 @@ class LocalDocker:
         for line in p.stdout.splitlines():
             c = json.loads(line)
             labels = dict(kv.split("=", 1) for kv in c.get("Labels", "").split(",") if "=" in kv)
-            out.append({"name": c["Names"], "running": c["State"] == "running", "state": labels.get("factory.state")})
+            out.append(
+                {
+                    "name": c["Names"],
+                    "running": c["State"] == "running",
+                    "state": labels.get("factory.state"),
+                    "task": labels.get("factory.task"),
+                }
+            )
         return out

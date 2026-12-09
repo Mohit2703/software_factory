@@ -75,3 +75,5 @@ jobs:
       # After the upload: prune deletes some of the run folders kept above.
       - name: Prune after a merge
         run: tests/e2e_prune.sh "$RUNNER_TEMP/e2e"
+      - name: Repo config with a service (reachable; internet still blocked)
+        run: tests/e2e_services.sh "$RUNNER_TEMP/e2e-services"

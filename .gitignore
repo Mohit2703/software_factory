@@ -2,3 +2,7 @@ state/
 runs/
 __pycache__/
 .ruff_cache/
+
+# Repo configs describe your own (often private) repositories: kept local, never committed.
+config/repos/*
+!config/repos/README.md

@@ -5,7 +5,7 @@ import json
 import sys
 from pathlib import Path
 
-from . import config, db, report
+from . import config, db, report, repos
 from . import spec as specmod
 from .driver import Driver
 from .executor import ExecutorError
@@ -31,7 +31,7 @@ def _status(conn, drv: Driver) -> str:
         rows.append((t["id"], t["state"], latest, f"{attempt}/{cfg['max_build_attempts']}", report.fmt_cost(cost)))
     widths = [max(len(r[i]) for r in rows) for i in range(len(rows[0]))]
     lines = ["  ".join(c.ljust(w) for c, w in zip(r, widths, strict=False)).rstrip() for r in rows]
-    running_rows = conn.execute("SELECT profile FROM tasks WHERE state = 'running'").fetchall()
+    running_rows = conn.execute("SELECT * FROM tasks WHERE state = 'running'").fetchall()
     running = len(running_rows)
     ready = conn.execute("SELECT COUNT(*) FROM tasks WHERE state = 'ready'").fetchone()[0]
     gates = [t["id"] for t in tickets if t["state"] in ("gate1", "gate2")]
@@ -42,7 +42,7 @@ def _status(conn, drv: Driver) -> str:
         f"waiting on you: {', '.join(gates) or 'none'} · needs a human: {', '.join(stuck) or 'none'}"
     )
     try:
-        used = sum(drv.limit(r["profile"]) for r in running_rows)
+        used = sum(drv.reserve(r) for r in running_rows)  # worker limit + its services, as the scheduler counts
         lines.append(f"memory reserved {fmt_mem(used)} of {fmt_mem(drv.budget)} budget")
     except ExecutorError as e:
         lines.append(f"memory: {e}")
@@ -74,12 +74,15 @@ def main(argv: list[str] | None = None) -> int:
     s = sub.add_parser("submit", help="queue a ticket")
     s.add_argument("ticket")
     s.add_argument("--repo", required=True, help="path to the git repository")
-    s.add_argument("--title", required=True)
-    s.add_argument("--base", default="HEAD", help="ref the work starts from (default HEAD)")
-    s.add_argument("--branch", help="branch to create (default factory/<ticket>); use Linear's gitBranchName")
-    g = s.add_mutually_exclusive_group(required=True)
-    g.add_argument("--spec", help="an approved spec: skips the spec stage and Gate 1")
-    g.add_argument("--brief", help="a brief: the spec stage writes the spec, then Gate 1")
+    s.add_argument("--title", help="required unless the ticket id is a Linear issue (ENG-1234): taken from Linear")
+    s.add_argument("--base", help="ref the work starts from (default: the repo config's base, else HEAD)")
+    s.add_argument(
+        "--repo-config", help="config/repos/<name>.json to use (default: matched by origin URL; 'none' for none)"
+    )
+    s.add_argument("--branch", help="branch to create (default: the Linear issue branch name, else factory/<ticket>)")
+    g = s.add_mutually_exclusive_group()
+    g.add_argument("--spec", help="an approved spec: skips the spec stage")
+    g.add_argument("--brief", help="a brief: the spec stage writes the spec, then it builds")
     s.add_argument(
         "--agent",
         choices=["claude", "fake"],
@@ -88,17 +91,33 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     r = sub.add_parser("run", help="run the scheduler until idle")
-    r.add_argument("--watch", action="store_true", help="keep waiting for gate approvals")
+    r.add_argument("--watch", action="store_true", help="keep running until the queue is empty")
     sub.add_parser("status", help="what is running, queued and waiting on you")
-    a = sub.add_parser("approve", help="pass Gate 1 or Gate 2")
+    a = sub.add_parser(
+        "approve",
+        help="approve a ticket stranded at an old gate (gates are off now)",
+    )
     a.add_argument("ticket")
-    j = sub.add_parser("reject", help="stop a ticket at a gate")
+    pb = sub.add_parser("publish", help="push an approved ticket's branch, open its PR and queue it")
+    pb.add_argument("ticket")
+    rv = sub.add_parser("revise", help="send a ticket that is stuck back with your feedback")
+    rv.add_argument("ticket")
+    rv.add_argument("--feedback", required=True)
+    j = sub.add_parser("reject", help="stop a ticket")
     j.add_argument("ticket")
     j.add_argument("--reason", required=True)
     lg = sub.add_parser("logs", help="logs for one task")
     lg.add_argument("task")
     rp = sub.add_parser("report", help="completion report for a ticket, or a digest of all")
     rp.add_argument("ticket", nargs="?")
+    im = sub.add_parser("image", help="build a repo's worker image (dependencies from its lockfiles)")
+    im.add_argument("action", choices=["build", "tag"])
+    im.add_argument("name", help="repo config name (config/repos/<name>.json)")
+    im.add_argument("--repo", required=True, help="path to a clone of the repository")
+    im.add_argument("--ref", help="lockfiles from this ref (default: the config's base)")
+    w = sub.add_parser("web", help="a web page: memory, executors, tasks, and hand tickets to the driver")
+    w.add_argument("--port", type=int, default=8765)
+    w.add_argument("--host", default="127.0.0.1", help="keep it on localhost: the page can start work")
     pr = sub.add_parser("prune", help="after merging: mark merged tickets, delete their branches and old run folders")
     pr.add_argument("--keep-days", type=float, default=7, help="days to keep run folders after merge or reject (7)")
     pr.add_argument("--dry-run", action="store_true", help="say what would be removed, change nothing")
@@ -111,13 +130,27 @@ def main(argv: list[str] | None = None) -> int:
     drv = Driver(conn, config.load())
     try:
         if args.cmd == "submit":
-            drv.submit(args.ticket, args.repo, args.title, args.base, args.branch, args.spec, args.brief, args.agent)
+            drv.submit(
+                args.ticket,
+                args.repo,
+                args.title,
+                args.base,
+                args.branch,
+                args.spec,
+                args.brief,
+                args.agent,
+                args.repo_config,
+            )
         elif args.cmd == "run":
             return drv.run(watch=args.watch)
         elif args.cmd == "status":
             print(_status(conn, drv))
         elif args.cmd == "approve":
             print(drv.approve(args.ticket))
+        elif args.cmd == "publish":
+            print(drv.publish_ticket(args.ticket))
+        elif args.cmd == "revise":
+            print(drv.revise(args.ticket, args.feedback))
         elif args.cmd == "reject":
             drv.reject(args.ticket, args.reason)
         elif args.cmd == "logs":
@@ -132,9 +165,22 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"(saved to {path})", file=sys.stderr)
             else:
                 print(report.digest(conn))
+        elif args.cmd == "image":
+            rc = repos.load(args.name)
+            repo = Path(args.repo).resolve()
+            ref = args.ref or rc.base or "HEAD"
+            if args.action == "tag":
+                tag = repos.image_tag(rc, repo, repos.gitops.resolve(repo, ref), drv.cfg["image"])
+                print(f"{tag} ({'built' if tag and repos.image_exists(tag) else 'not built'})")
+            else:
+                print(f"built {repos.build_image(rc, repo, ref, drv.cfg['image'])}")
+        elif args.cmd == "web":
+            from .web import serve  # only this command needs it
+
+            return serve(args.host, args.port)
         elif args.cmd == "prune":
             return prune(drv, args.keep_days, args.dry_run, not args.no_fetch, args.into, args.rejected_branches)
-    except (ValueError, KeyError, GitError, specmod.SpecError, FileNotFoundError) as e:
+    except (ValueError, KeyError, GitError, specmod.SpecError, FileNotFoundError, ExecutorError) as e:
         print(f"factory: {e}", file=sys.stderr)
         return 1
     return 0

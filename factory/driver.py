@@ -9,10 +9,13 @@ import re
 import shutil
 import sqlite3
 import sys
+import tempfile
 import time
 from pathlib import Path
+from urllib.parse import urlparse
 
-from . import db, gitops, prompts, report
+from . import db, gitops, linear, notify, prompts, report, repos
+from . import publish as publishmod
 from . import spec as specmod
 from .config import FAKE_AGENT, RUNS
 from .executor import ExecutorError, LocalDocker
@@ -24,7 +27,67 @@ AGENT_STAGES = ("spec", "build", "verify")  # stages where a model does the work
 MAX_SPEC_ATTEMPTS = 2
 MAX_VERIFY_RUNS = 2  # verifier crashes / bad verdict files, per build attempt
 MAX_INFRA_RETRIES = 1  # launch/startup errors; out-of-memory has its own rule
+# How a worker authenticates to Claude, in order of preference when both are set. Each is passed
+# into the container by NAME only. CLAUDE_CODE_OAUTH_TOKEN (from `claude setup-token`) runs on a
+# Claude plan: usage counts against the plan's limits and is not billed per call.
+AUTH_VARS = ("CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY")
+
+
+TOKEN_FILE = Path(
+    os.environ.get("FACTORY_CLAUDE_TOKEN_FILE") or Path.home() / ".config" / "software-factory" / "claude-oauth-token"
+)
+
+
+def _load_token_file() -> None:
+    """Plan token from a private file, when neither variable is set: lets any shell run the factory.
+
+    Refused unless only the owner can read it. Loaded into this process's environment, and from
+    there into workers by NAME, like the variables themselves.
+    """
+    if any(os.environ.get(v) for v in AUTH_VARS) or not TOKEN_FILE.exists():
+        return
+    if TOKEN_FILE.stat().st_mode & 0o077:
+        raise LaunchBlocked(f"{TOKEN_FILE} is readable by others: run `chmod 600 {TOKEN_FILE}`")
+    token = TOKEN_FILE.read_text().strip()
+    if token:
+        os.environ["CLAUDE_CODE_OAUTH_TOKEN"] = token
+
+
+def _load_tool_token(name: str, var: str) -> None:
+    """A tool token from ~/.config/software-factory/<name>-token when the variable is unset (owner-only file)."""
+    f = TOKEN_FILE.parent / f"{name}-token"
+    if os.environ.get(var) or not f.exists() or f.stat().st_mode & 0o077:
+        return
+    token = f.read_text().strip()
+    if token:
+        os.environ[var] = token
+
+
+def auth_var() -> str | None:
+    _load_token_file()
+    return next((v for v in AUTH_VARS if os.environ.get(v)), None)
+
+
+def mcp_config(servers: dict[str, dict]) -> dict:
+    """The --mcp-config file: HTTP servers whose bearer token is read from a variable inside the container."""
+    return {
+        "mcpServers": {
+            name: {"type": "http", "url": m["url"], "headers": {"Authorization": "Bearer ${" + m["env"] + "}"}}
+            for name, m in servers.items()
+        }
+    }
+
+
 TICKET_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+PR_URL = re.compile(r"^https://[^\s<>\"']{3,300}$")  # https only: it becomes a link on the web page
+
+
+# Runs before the repo's setup commands in /task/setup.sh: wait for each service's port.
+SETUP_PRELUDE = """wait_for() {
+  for _ in $(seq 120); do (exec 3<>"/dev/tcp/$1/$2") 2>/dev/null && return 0; sleep 1; done
+  echo "[setup] service $1:$2 never accepted a connection" >&2; return 1
+}
+"""
 
 
 class LaunchBlocked(Exception):
@@ -102,6 +165,17 @@ class Driver:
     def limit(self, profile: str) -> int:
         return parse_mem(self.cfg["profiles"][profile]["memory"])
 
+    def repo_cfg(self, ticket: sqlite3.Row) -> repos.RepoConfig | None:
+        return repos.load(ticket["repo_config"]) if ticket["repo_config"] else None
+
+    def services(self, task: sqlite3.Row) -> list[repos.Service]:
+        rc = self.repo_cfg(self.ticket(task["ticket_id"]))
+        return rc.services_for(task["stage"]) if rc else []
+
+    def reserve(self, task: sqlite3.Row) -> int:
+        """Memory a task holds while it runs: its worker's limit plus its service containers'."""
+        return self.limit(task["profile"]) + sum(parse_mem(s.memory) for s in self.services(task))
+
     @property
     def budget(self) -> int:
         """Memory the factory may reserve: an explicit memory_budget, or Docker's memory minus headroom."""
@@ -157,12 +231,74 @@ class Driver:
         self,
         ticket_id: str,
         repo: str,
-        title: str,
-        base: str,
+        title: str | None,
+        base: str | None,
         branch: str | None,
         spec_file: str | None,
         brief_file: str | None,
         agent: str,
+        repo_config: str | None = None,
+    ) -> str:
+        """Queue a ticket and return its id (a new Linear issue's id when one had to be created)."""
+        if not TICKET_ID.match(ticket_id):
+            raise ValueError("ticket id: letters, digits, '-' and '_' only")
+        if self.ticket(ticket_id):
+            raise ValueError(f"ticket {ticket_id} already exists")
+        made = None
+        issue = self.linear_issue(ticket_id)
+        if issue:  # the id is a real Linear issue: its title, description and branch name fill what you left out
+            title = title or issue.title
+            branch = branch or issue.branch
+            if not spec_file:
+                # What you typed (if anything) comes first; the issue's own text follows it, so "do ENG-1234" is enough.
+                typed = Path(brief_file).read_text().strip() if brief_file else ""
+                fd, brief_file = tempfile.mkstemp(suffix=".md")
+                with os.fdopen(fd, "w") as f:
+                    f.write((typed + "\n\n---\n\n" if typed else "") + linear.brief_text(issue))
+                made = brief_file
+        if not title:
+            raise ValueError("Give a title (or use a Linear issue id like ENG-1234 and it is taken from Linear).")
+        if not (spec_file or brief_file):
+            raise ValueError("Give a brief or a spec.")
+        created = None
+        if not issue and self.can_create_issue(ticket_id, agent) and (title or brief_file or spec_file):
+            # No Linear issue was given: make one, and the ticket takes its id, title and branch name.
+            src = Path(spec_file or brief_file).read_text() if (spec_file or brief_file) else ""
+            head = " ".join(src.strip().split("\n", 1)[0].split())[:120]
+            try:
+                created = linear.create_issue(self.cfg["linear_team"], title or head, src.strip() or (title or head))
+            except linear.LinearError as e:
+                raise ValueError(f"Could not create the Linear issue: {e}") from None
+            ticket_id, title, branch = created.identifier, title or created.title, branch or created.branch
+        try:
+            self._submit(ticket_id, repo, title, base, branch, spec_file, brief_file, agent, repo_config)
+        except Exception:
+            if created:  # don't leave an issue behind for work that never started
+                self.linear_note(
+                    created.identifier,
+                    "The factory could not start this task, so it is cancelled.",
+                    "canceled",
+                    force=True,
+                )
+            raise
+        finally:
+            if made:
+                os.unlink(made)
+        if created:
+            self.log(f"created Linear {created.identifier}: {created.url}", ticket=ticket_id)
+        return ticket_id
+
+    def _submit(
+        self,
+        ticket_id: str,
+        repo: str,
+        title: str,
+        base: str | None,
+        branch: str | None,
+        spec_file: str | None,
+        brief_file: str | None,
+        agent: str,
+        repo_config: str | None = None,
     ) -> None:
         if not TICKET_ID.match(ticket_id):
             raise ValueError("ticket id: letters, digits, '-' and '_' only")
@@ -170,7 +306,18 @@ class Driver:
             raise ValueError(f"ticket {ticket_id} already exists")
         repo_path = Path(repo).resolve()
         gitops.git("rev-parse", "--git-dir", cwd=repo_path)
+        if repo_config == "none":
+            rc = None
+        else:
+            rc = repos.load(repo_config) if repo_config else repos.find(repo_path)
+        base = base or (rc.base if rc and rc.base else "HEAD")
         base_sha = gitops.resolve(repo_path, base)
+        image = repos.image_tag(rc, repo_path, base_sha, self.cfg["image"]) if rc else None
+        if image and not repos.image_exists(image):
+            raise ValueError(
+                f"{rc.name} needs its image {image} for {base} ({base_sha[:7]}): its lockfiles changed or it "
+                f"was never built. Build it with:\n  factory image build {rc.name} --repo {repo_path} --ref {base}"
+            )
         branch = branch or f"factory/{ticket_id.lower()}"
         if gitops.branch_exists(repo_path, branch):
             raise ValueError(f"branch {branch} already exists in {repo_path}; choose another with --branch")
@@ -190,7 +337,7 @@ class Driver:
         now = db.now()
         self.conn.execute(
             "INSERT INTO tickets (id, title, repo, base_ref, base_sha, branch, agent, brief_path, spec_path,"
-            " state, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            " state, created_at, updated_at, repo_config, image) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 ticket_id,
                 title,
@@ -204,10 +351,13 @@ class Driver:
                 "build" if spec_file else "spec",
                 now,
                 now,
+                rc.name if rc else None,
+                image,
             ),
         )
         how = "spec supplied, Gate 1 skipped" if spec_file else "spec stage first"
-        self.log(f"submitted ({how}); base {base_sha[:7]} → {branch}", ticket=ticket_id)
+        where = f"repo config {rc.name}, image {image or self.cfg['image']}" if rc else "generic image"
+        self.log(f"submitted ({how}); base {base_sha[:7]} → {branch}; {where}", ticket=ticket_id)
         self.new_task(ticket_id, "build" if spec_file else "spec", 1)
 
     def new_task(
@@ -253,14 +403,186 @@ class Driver:
             self.set_ticket(ticket_id, state="approved")
             self.log("Gate 2 approved", ticket=ticket_id)
             self.cleanup_ticket(ticket_id)
-            rpt = RUNS / ticket_id / "report.md"
-            return (
-                "Approved. The branch is in your repo; to open the draft PR:\n"
-                f"  cd {t['repo']}\n"
-                f"  git push -u origin {t['branch']}\n"
-                f'  gh pr create --draft --head {t["branch"]} --title "{t["title"]}" --body-file {rpt}'
-            )
+            return "Approved. " + self.publish_ticket(ticket_id)
         raise ValueError(f"{ticket_id} is not at a gate (state: {t['state']})")
+
+    def can_create_issue(self, ticket_id: str, agent: str) -> bool:
+        """Real (claude) work with no Linear issue behind it gets one created, when configured."""
+        c = self.cfg
+        return bool(
+            agent == "claude"
+            and c.get("linear")
+            and c.get("linear_create")
+            and c.get("linear_team")
+            and not linear.is_issue_id(ticket_id)
+            and linear.token()
+        )
+
+    def linear_note(
+        self, ticket_id: str, comment: str | None = None, state: str | None = None, force: bool = False
+    ) -> None:
+        """Comment on the ticket's Linear issue and/or move its status. Best effort: a Linear problem is logged only.
+
+        state is a key of `linear_states` ("started", "review", "canceled"). Only real (claude) tickets whose id is a
+        Linear issue are touched; the fake agent and plain ids never reach Linear.
+        """
+        t = self.ticket(ticket_id)
+        if not (self.cfg.get("linear") and linear.is_issue_id(ticket_id) and linear.token()):
+            return
+        if not force and (t is None or t["agent"] != "claude"):
+            return
+        if state and (name := (self.cfg.get("linear_states") or {}).get(state)):
+            try:
+                linear.set_state(ticket_id, name)
+            except linear.LinearError as e:
+                self.log(f"could not move Linear {ticket_id} to {name!r}: {e}", ticket=ticket_id)
+        if comment:  # tried even if the status change failed
+            try:
+                linear.comment(ticket_id, comment)
+            except linear.LinearError as e:
+                self.log(f"could not comment on Linear {ticket_id}: {e}", ticket=ticket_id)
+
+    def completion_summary(self, ticket_id: str) -> str:
+        """One line for the Linear comment: what verification said, what changed, how many build attempts."""
+        bits = []
+        v = self.conn.execute(
+            "SELECT failure_detail FROM tasks WHERE ticket_id = ? AND stage = 'verify' AND state = 'passed' "
+            "ORDER BY rowid DESC LIMIT 1",
+            (ticket_id,),
+        ).fetchone()
+        if v and v["failure_detail"]:
+            bits.append(f"verification {v['failure_detail']}")
+        rpt = RUNS / ticket_id / "report.md"
+        if rpt.exists():
+            m = re.search(r"\d+ files? changed[^\n]*", rpt.read_text())
+            if m:
+                bits.append(m.group(0).strip())
+        n = self.conn.execute(
+            "SELECT COUNT(*) FROM tasks WHERE ticket_id = ? AND stage = 'build'", (ticket_id,)
+        ).fetchone()[0]
+        bits.append(f"{n} build attempt{'s' if n != 1 else ''}")
+        return " · ".join(bits)
+
+    def linear_issue(self, ticket_id: str) -> linear.Issue | None:
+        """The Linear issue behind this ticket id, if it looks like one and a Linear key is set."""
+        if not (self.cfg.get("linear") and linear.is_issue_id(ticket_id) and linear.token()):
+            return None
+        try:
+            issue = linear.fetch(ticket_id)
+        except linear.LinearError as e:
+            raise ValueError(f"{ticket_id} looks like a Linear issue, but: {e}") from None
+        self.log(f"linked to Linear {issue.identifier}: {issue.url}", ticket=ticket_id)
+        return issue
+
+    def mcp_servers(self, stage: str) -> dict[str, dict]:
+        """Configured MCP servers this stage may use and whose token exists on the host."""
+        out = {}
+        for name, m in (self.cfg.get("mcp_servers") or {}).items():
+            _load_tool_token(name, m["env"])
+            if stage in m.get("stages", []) and os.environ.get(m["env"]):
+                out[name] = m
+        return out
+
+    def publish_ticket(self, ticket_id: str) -> str:
+        """Push the approved ticket's branch, open the PR and queue it (per config). Git/gh failures don't raise."""
+        t = self.ticket(ticket_id)
+        if t is None:
+            raise ValueError(f"no ticket {ticket_id}")
+        if t["state"] != "approved":
+            raise ValueError(f"{ticket_id} is not approved (state: {t['state']})")
+        rpt = RUNS / ticket_id / "report.md"
+        body = rpt
+        if self.cfg.get("linear") and linear.is_issue_id(ticket_id):
+            body = RUNS / ticket_id / "pr-body.md"  # Linear's GitHub integration closes the issue on merge
+            body.write_text(f"Closes {ticket_id}\n\n" + rpt.read_text())
+        manual = (
+            "The branch is in your repo; to open the PR yourself:\n"
+            f"  cd {t['repo']}\n"
+            f"  git push -u origin {t['branch']}\n"
+            f'  gh pr create --head {t["branch"]} --title "{t["title"]}" --body-file {rpt}'
+        )
+        if not self.cfg.get("open_pr") or t["agent"] == "fake":
+            return manual
+        try:
+            out = publishmod.publish(
+                t["repo"],
+                t["branch"],
+                t["base_ref"],
+                ticket_id,
+                t["title"],
+                body,
+                enqueue=bool(self.cfg.get("enqueue_pr")),
+            )
+        except publishmod.PublishError as e:
+            self.log(f"could not open the PR: {e}", ticket=ticket_id)
+            return f"The PR was not opened ({e}). " + manual
+        self.set_ticket(ticket_id, pr_url=out["url"])
+        self.log(f"PR opened{' and queued for merge' if out['queued'] else ''}: {out['url']}", ticket=ticket_id)
+        if out.get("created") and self.cfg.get("linear") and linear.is_issue_id(ticket_id) and linear.token():
+            self.linear_note(
+                ticket_id,
+                f"Pull request opened by the factory: {out['url']}\n\n{self.completion_summary(ticket_id)}",
+                "review",
+            )
+        if out.get("created") and self.cfg.get("notify_slack"):
+            try:  # a failed notification never undoes the PR
+                if notify.announce(out["url"]):
+                    self.log("sent the PR link to the review channel on Slack", ticket=ticket_id)
+                else:
+                    self.log("no Slack webhook configured: review channel not told", ticket=ticket_id)
+            except notify.NotifyError as e:
+                self.log(f"could not tell the review channel: {e}", ticket=ticket_id)
+        return f"PR {out['url']}" + (" is in the merge queue." if out["queued"] else " is open.")
+
+    def set_pr(self, ticket_id: str, url: str | None) -> None:
+        """Attach (or, with an empty value, remove) the ticket's pull request link."""
+        if self.ticket(ticket_id) is None:
+            raise ValueError(f"no ticket {ticket_id}")
+        url = (url or "").strip()
+        if url and not PR_URL.match(url):
+            raise ValueError("That doesn't look like a PR link. Paste the full https:// address.")
+        self.set_ticket(ticket_id, pr_url=url or None)
+        self.log(f"PR link {'set: ' + url if url else 'removed'}", ticket=ticket_id)
+
+    def revise(self, ticket_id: str, feedback: str) -> str:
+        """Send a ticket back with the reviewer's words: re-spec at Gate 1, rebuild at Gate 2 or when stuck.
+
+        A person asking for changes is not a failed attempt, so this is not capped by max_build_attempts.
+        """
+        t = self.ticket(ticket_id)
+        if t is None:
+            raise ValueError(f"no ticket {ticket_id}")
+        feedback = feedback.strip()
+        if not feedback:
+            raise ValueError("Say what should change.")
+        if t["state"] == "gate1":
+            old = Path(t["spec_path"]).read_text() if t["spec_path"] else ""
+            last = self.conn.execute(
+                "SELECT MAX(attempt) FROM tasks WHERE ticket_id = ? AND stage = 'spec'", (ticket_id,)
+            ).fetchone()[0]
+            self.set_ticket(ticket_id, state="spec")
+            self.log(f"changes requested at Gate 1: {feedback[:300]}", ticket=ticket_id)
+            self.new_task(
+                ticket_id,
+                "spec",
+                (last or 0) + 1,
+                feedback=f"The spec you wrote:\n\n{old}\n\nThe reviewer asks for these changes:\n\n{feedback}",
+            )
+            return "Sent back to the spec stage."
+        if t["state"] in ("gate2", "needs_human") and t["spec_path"]:
+            done = self.conn.execute(
+                "SELECT MAX(attempt) FROM tasks WHERE ticket_id = ? AND stage = 'build'", (ticket_id,)
+            ).fetchone()[0]
+            self.set_ticket(ticket_id, state="build", note=None)
+            self.log(f"changes requested: {feedback[:300]}", ticket=ticket_id)
+            self.new_task(
+                ticket_id,
+                "build",
+                (done or 0) + 1,
+                feedback=f"The reviewer read the result and asks for these changes:\n\n{feedback}",
+            )
+            return "Sent back to build."
+        raise ValueError(f"{ticket_id} is not waiting on you for changes (state: {t['state']}).")
 
     def reject(self, ticket_id: str, reason: str) -> None:
         t = self.ticket(ticket_id)
@@ -268,6 +590,7 @@ class Driver:
             raise ValueError(f"{ticket_id} is not at a gate")
         self.set_ticket(ticket_id, state="rejected", note=reason)
         self.log(f"rejected: {reason}", ticket=ticket_id)
+        self.linear_note(ticket_id, f"Rejected: {reason}")
         self.cleanup_ticket(ticket_id)
 
     # ----- launching -----
@@ -275,10 +598,10 @@ class Driver:
     def launch(self, task: sqlite3.Row) -> None:
         t = self.ticket(task["ticket_id"])
         stage = task["stage"]
-        if stage != "check" and t["agent"] == "claude" and not os.environ.get("ANTHROPIC_API_KEY"):
+        if stage != "check" and t["agent"] == "claude" and not auth_var():
             raise LaunchBlocked(
-                "ANTHROPIC_API_KEY is not set. It is the one secret workers get: "
-                "name the credit that pays for it, export it, then run again."
+                "no Claude credential: export CLAUDE_CODE_OAUTH_TOKEN (your Claude plan, from `claude setup-token`) "
+                "or ANTHROPIC_API_KEY (billed per call: name the credit that pays for it)."
             )
 
         run_dir = Path(task["run_dir"])
@@ -300,7 +623,13 @@ class Driver:
         }
         (task_dir / "meta.json").write_text(json.dumps(meta, indent=2))
         spec_text = Path(t["spec_path"]).read_text() if t["spec_path"] else ""
-        common = {"TICKET_ID": t["id"], "TITLE": t["title"]}
+        rc = self.repo_cfg(t)
+        mcp = self.mcp_servers(stage) if t["agent"] == "claude" else {}
+        common = {
+            "TICKET_ID": t["id"],
+            "TITLE": t["title"],
+            "REPO_NOTES": prompts.repo_block(rc) + prompts.tools_block(list(mcp)),
+        }
         if stage == "spec":
             prompt = prompts.render(
                 "spec",
@@ -321,12 +650,31 @@ class Driver:
             prompt = prompts.render("verify", **common, SPEC=spec_text)
         else:  # check: the driver's own re-run of the Done-when commands
             prompt = None
-            (task_dir / "checks.txt").write_text("\n".join(specmod.parse(spec_text).done_when) + "\n")
+            checks = specmod.parse(spec_text).done_when + (rc.checks if rc else [])
+            (task_dir / "checks.txt").write_text("\n".join(checks) + "\n")
         if prompt is not None:
             (task_dir / "prompt.md").write_text(prompt)
 
         env = {"TASK_MAX_TURNS": str(self.cfg["max_turns"])}
+        env.update(gitops.identity_env(gitops.identity(Path(t["repo"]))))  # commits carry the user's own identity
+        services = rc.services_for(stage) if rc else []
+        if rc:
+            env.update(rc.env)
+            if rc.extra_domains:
+                env["FACTORY_EXTRA_DOMAINS"] = ",".join(rc.extra_domains)
+            if services:
+                env["FACTORY_ALLOW_TCP"] = " ".join(f"{s.name}:{s.port}" for s in services)
+            setup = [f"wait_for {s.name} {s.port}" for s in services] + rc.setup
+            if setup:
+                (task_dir / "setup.sh").write_text(SETUP_PRELUDE + "\n".join(setup) + "\n")
         pass_env: list[str] = []
+        if stage != "check" and mcp:
+            (task_dir / "mcp.json").write_text(json.dumps(mcp_config(mcp), indent=2))
+            domains = [d for d in env.get("FACTORY_EXTRA_DOMAINS", "").split(",") if d]
+            env["FACTORY_EXTRA_DOMAINS"] = ",".join(
+                dict.fromkeys(domains + [urlparse(m["url"]).hostname for m in mcp.values()])
+            )
+            pass_env += [m["env"] for m in mcp.values()]  # by name: the token never reaches a command line
         if stage != "check":
             if t["agent"] == "fake":
                 shutil.copy(FAKE_AGENT, task_dir / "agent.sh")
@@ -334,21 +682,47 @@ class Driver:
                 env["FACTORY_AGENT"] = "script"
             else:
                 env["TASK_MODEL"] = STAGE_MODEL[stage]
-                pass_env = ["ANTHROPIC_API_KEY"]
+                pass_env.append(auth_var())  # one credential, by name: the value never reaches a command line
+                if pass_env[-1] == "CLAUDE_CODE_OAUTH_TOKEN":
+                    env["FACTORY_AUTH"] = "plan"
 
         _open_perms(run_dir)
-        name = self.ex.launch(
-            task["id"],
-            task["profile"],
-            "check" if stage == "check" else "run",
-            repo_dir,
-            task_dir,
-            out_dir,
-            env,
-            pass_env,
-        )
+        network = None
+        if services:
+            network = self.ex.start_services(task["id"], services)
+            self.wait_ready(task, services)
+        try:
+            name = self.ex.launch(
+                task["id"],
+                task["profile"],
+                "check" if stage == "check" else "run",
+                repo_dir,
+                task_dir,
+                out_dir,
+                env,
+                pass_env,
+                image=t["image"],
+                network=network,
+            )
+        except ExecutorError:
+            self.ex.stop_services(task["id"])
+            raise
         self.set_task(task["id"], state="running", container=name, started_at=db.now(), start_sha=start_sha)
-        self.log(f"▶ started ({self.mem(task['profile'])})", ticket=t["id"], task=task["id"])
+        if env.get("FACTORY_AUTH") == "plan":
+            self.add_note(task["id"], "plan_auth")
+        extra = f" + {', '.join(s.name for s in services)}" if services else ""
+        self.log(f"▶ started ({self.mem(task['profile'])}{extra})", ticket=t["id"], task=task["id"])
+        if stage in ("spec", "build"):
+            self.linear_note(t["id"], state="started")
+
+    def wait_ready(self, task: sqlite3.Row, services: list[repos.Service], timeout: float = 120) -> None:
+        """Block until every service's readiness command passes. Postgres takes a few seconds."""
+        deadline = time.time() + timeout
+        while waiting := self.ex.services_ready(task["id"], services):
+            if time.time() > deadline:
+                self.ex.stop_services(task["id"])
+                raise ExecutorError(f"services not ready after {timeout:.0f}s: {', '.join(waiting)}")
+            time.sleep(1)
 
     # ----- reaping and classifying -----
 
@@ -365,6 +739,7 @@ class Driver:
         out = run_dir / "out"
         self.ex.save_logs(task["container"], run_dir / "container.log")
         self.ex.remove(task["container"])
+        self.ex.stop_services(task["id"])
 
         cost = turns = None
         try:
@@ -492,6 +867,7 @@ class Driver:
 
     def needs_human(self, ticket_id: str, note: str) -> None:
         self.set_ticket(ticket_id, state="needs_human", note=note)
+        self.linear_note(ticket_id, f"The factory stopped and needs a person: {note}")
         path = report.write(self.conn, ticket_id)
         self.log(f"🔴 needs a human: {note}. Report: {path}", ticket=ticket_id)
 
@@ -513,7 +889,8 @@ class Driver:
         dest.write_text(text)
         self.pass_task(task, f"{len(parsed.criteria)} criteria, {len(parsed.done_when)} check(s)")
         self.set_ticket(task["ticket_id"], spec_path=str(dest), state="gate1")
-        self.log(f"⏸ Gate 1: read {dest}, then `factory approve {task['ticket_id']}`", ticket=task["ticket_id"])
+        self.log(f"Gate 1 removed: spec at {dest} goes straight to build", ticket=task["ticket_id"])
+        self.approve(task["ticket_id"])
 
     def on_build(self, task: sqlite3.Row, code: int) -> None:
         t = self.ticket(task["ticket_id"])
@@ -528,7 +905,9 @@ class Driver:
 
         auto_commit = False
         if gitops.dirty(repo_dir):
-            gitops.commit_all(repo_dir, f"{t['id']}: changes the agent left uncommitted")
+            gitops.commit_all(
+                repo_dir, f"{t['id']}: changes the agent left uncommitted", gitops.identity(Path(t["repo"]))
+            )
             auto_commit = True
         head = gitops.head(repo_dir)
         if head == t["base_sha"]:
@@ -590,12 +969,13 @@ class Driver:
         self.pass_task(task, note)
         self.set_ticket(t["id"], state="gate2")
         path = report.write(self.conn, t["id"])
-        self.log(f"⏸ Gate 2: report at {path}", ticket=t["id"])
+        self.log(f"Gate 2 removed: report at {path}, ticket approved automatically", ticket=t["id"])
+        self.approve(t["id"])
 
     # ----- the loop -----
 
     def does_not_fit(self, task: sqlite3.Row) -> None:
-        need = self.limit(task["profile"])
+        need = self.reserve(task)
         self.set_task(
             task["id"],
             state="failed",
@@ -617,7 +997,7 @@ class Driver:
             if self._last_wait != task["id"]:
                 self._last_wait = task["id"]
                 self.log(
-                    f"waiting for memory: needs {fmt_mem(self.limit(task['profile']))}, "
+                    f"waiting for memory: needs {fmt_mem(self.reserve(task))}, "
                     f"{fmt_mem(self.budget - used)} free of {fmt_mem(self.budget)}",
                     ticket=task["ticket_id"],
                     task=task["id"],
@@ -636,7 +1016,7 @@ class Driver:
                 launch, too_big, waiting = pick_launchable(
                     self.tasks_in("ready"),
                     self.tasks_in("running"),
-                    lambda t: self.limit(t["profile"]),
+                    self.reserve,
                     self.budget,
                     slots,
                 )

@@ -1,5 +1,5 @@
 IMAGE   ?= factory-worker
-TAG     ?= 0.3.0
+TAG     ?= 0.3.3
 PROFILE ?= standard
 
 # Root only long enough to install the firewall; entrypoint then drops to

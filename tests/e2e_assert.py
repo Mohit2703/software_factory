@@ -25,12 +25,12 @@ def tasks(ticket):
 states = {r["id"]: r["state"] for r in conn.execute("SELECT id, state FROM tickets")}
 expected = {
     "ok-1": "approved",
-    "verifyfail-1": "gate2",
+    "verifyfail-1": "approved",
     "fail-1": "rejected",
-    "oom-1": "gate2",
-    "claims-1": "gate2",
+    "oom-1": "approved",
+    "claims-1": "approved",
     "oomheavy-1": "needs_human",
-    "oomsurvive-1": "gate2",
+    "oomsurvive-1": "approved",
 }
 check("every ticket ends in the expected state", states == expected, f"got {states}")
 
