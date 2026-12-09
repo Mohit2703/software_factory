@@ -31,7 +31,7 @@ def _status(conn, drv: Driver) -> str:
         rows.append((t["id"], t["state"], latest, f"{attempt}/{cfg['max_build_attempts']}", report.fmt_cost(cost)))
     widths = [max(len(r[i]) for r in rows) for i in range(len(rows[0]))]
     lines = ["  ".join(c.ljust(w) for c, w in zip(r, widths, strict=False)).rstrip() for r in rows]
-    running_rows = conn.execute("SELECT profile FROM tasks WHERE state = 'running'").fetchall()
+    running_rows = conn.execute("SELECT * FROM tasks WHERE state = 'running'").fetchall()
     running = len(running_rows)
     ready = conn.execute("SELECT COUNT(*) FROM tasks WHERE state = 'ready'").fetchone()[0]
     gates = [t["id"] for t in tickets if t["state"] in ("gate1", "gate2")]
@@ -42,7 +42,7 @@ def _status(conn, drv: Driver) -> str:
         f"waiting on you: {', '.join(gates) or 'none'} · needs a human: {', '.join(stuck) or 'none'}"
     )
     try:
-        used = sum(drv.limit(r["profile"]) for r in running_rows)
+        used = sum(drv.reserve(r) for r in running_rows)  # worker limit + its services, as the scheduler counts
         lines.append(f"memory reserved {fmt_mem(used)} of {fmt_mem(drv.budget)} budget")
     except ExecutorError as e:
         lines.append(f"memory: {e}")

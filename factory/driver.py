@@ -24,6 +24,37 @@ AGENT_STAGES = ("spec", "build", "verify")  # stages where a model does the work
 MAX_SPEC_ATTEMPTS = 2
 MAX_VERIFY_RUNS = 2  # verifier crashes / bad verdict files, per build attempt
 MAX_INFRA_RETRIES = 1  # launch/startup errors; out-of-memory has its own rule
+# How a worker authenticates to Claude, in order of preference when both are set. Each is passed
+# into the container by NAME only. CLAUDE_CODE_OAUTH_TOKEN (from `claude setup-token`) runs on a
+# Claude plan: usage counts against the plan's limits and is not billed per call.
+AUTH_VARS = ("CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY")
+
+
+TOKEN_FILE = Path(
+    os.environ.get("FACTORY_CLAUDE_TOKEN_FILE") or Path.home() / ".config" / "software-factory" / "claude-oauth-token"
+)
+
+
+def _load_token_file() -> None:
+    """Plan token from a private file, when neither variable is set: lets any shell run the factory.
+
+    Refused unless only the owner can read it. Loaded into this process's environment, and from
+    there into workers by NAME, like the variables themselves.
+    """
+    if any(os.environ.get(v) for v in AUTH_VARS) or not TOKEN_FILE.exists():
+        return
+    if TOKEN_FILE.stat().st_mode & 0o077:
+        raise LaunchBlocked(f"{TOKEN_FILE} is readable by others: run `chmod 600 {TOKEN_FILE}`")
+    token = TOKEN_FILE.read_text().strip()
+    if token:
+        os.environ["CLAUDE_CODE_OAUTH_TOKEN"] = token
+
+
+def auth_var() -> str | None:
+    _load_token_file()
+    return next((v for v in AUTH_VARS if os.environ.get(v)), None)
+
+
 TICKET_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 
 
@@ -309,10 +340,11 @@ class Driver:
     def launch(self, task: sqlite3.Row) -> None:
         t = self.ticket(task["ticket_id"])
         stage = task["stage"]
-        if stage != "check" and t["agent"] == "claude" and not os.environ.get("ANTHROPIC_API_KEY"):
+        if stage != "check" and t["agent"] == "claude" and not auth_var():
             raise LaunchBlocked(
-                "ANTHROPIC_API_KEY is not set. It is the one secret workers get: "
-                "name the credit that pays for it, export it, then run again."
+                "no Claude credential: export CLAUDE_CODE_OAUTH_TOKEN (your Claude plan, from `claude setup-token`) "
+                "or ANTHROPIC_API_KEY (billed per call: name the credit that pays for it). It is the one secret "
+                "workers get."
             )
 
         run_dir = Path(task["run_dir"])
@@ -380,7 +412,9 @@ class Driver:
                 env["FACTORY_AGENT"] = "script"
             else:
                 env["TASK_MODEL"] = STAGE_MODEL[stage]
-                pass_env = ["ANTHROPIC_API_KEY"]
+                pass_env = [auth_var()]  # one credential, by name: the value never reaches a command line
+                if pass_env[0] == "CLAUDE_CODE_OAUTH_TOKEN":
+                    env["FACTORY_AUTH"] = "plan"
 
         _open_perms(run_dir)
         network = None
@@ -404,6 +438,8 @@ class Driver:
             self.ex.stop_services(task["id"])
             raise
         self.set_task(task["id"], state="running", container=name, started_at=db.now(), start_sha=start_sha)
+        if env.get("FACTORY_AUTH") == "plan":
+            self.add_note(task["id"], "plan_auth")
         extra = f" + {', '.join(s.name for s in services)}" if services else ""
         self.log(f"▶ started ({self.mem(task['profile'])}{extra})", ticket=t["id"], task=task["id"])
 

@@ -36,7 +36,7 @@ check "allowed: pypi.org"           curl -sS -m 10 -o /dev/null https://pypi.org
 
 leaked=""
 for v in AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN GITHUB_TOKEN GH_TOKEN \
-         GOOGLE_APPLICATION_CREDENTIALS DATABASE_URL ANTHROPIC_API_KEY; do
+         GOOGLE_APPLICATION_CREDENTIALS DATABASE_URL ANTHROPIC_API_KEY CLAUDE_CODE_OAUTH_TOKEN; do
   [[ -n "${!v:-}" ]] && leaked+=" $v"
 done
 if [[ -z "$leaked" ]]; then pass "no credentials in env"; else fail "credentials in env:$leaked"; fi

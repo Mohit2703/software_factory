@@ -35,6 +35,19 @@ Pipeline per ticket: `spec → Gate 1 → build → check → verify → Gate 2`
 | container/launch error | no | one retry, then needs a human |
 | `max_build_attempts` used up | — | needs a human; report written anyway |
 
+### Claude credential for workers
+
+Workers need exactly one, passed into the container by name only. First found wins:
+
+| source | billing |
+|--------|---------|
+| `CLAUDE_CODE_OAUTH_TOKEN` (from `claude setup-token`) | your Claude plan: counts against its usage limits, not billed per call; reports mark costs `(plan)` |
+| `ANTHROPIC_API_KEY` | per call: name the credit that pays for it first |
+| `~/.config/software-factory/claude-oauth-token` (or `FACTORY_CLAUDE_TOKEN_FILE`) | a plan token in a file, so any shell can run the factory; refused unless mode 600 |
+
+The normal `claude /login` session cannot be used: on a Mac it lives in the Keychain, which a
+Linux container cannot read, and it refreshes itself, so parallel workers sharing it would race.
+
 ### Per-repo config: `config/repos/<name>.json`
 
 A repo is matched to its config by its `origin` URL (or `submit --repo-config NAME`; `none`

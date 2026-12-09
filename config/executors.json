@@ -1,5 +1,5 @@
 {
-  "image": "factory-worker:0.3.1",
+  "image": "factory-worker:0.3.2",
   "max_concurrent": 2,
   "max_build_attempts": 2,
   "max_turns": 60,
