@@ -24,7 +24,7 @@ def docker_ids(*args):
 
 
 ticket = conn.execute("SELECT state FROM tickets WHERE id = 'ok-svc'").fetchone()[0]
-check("ticket reaches Gate 2", ticket == "gate2", ticket)
+check("ticket is approved automatically", ticket == "approved", ticket)
 checks = json.loads((runs / "ok-svc.check-1" / "out" / "checks.json").read_text())
 exits = [c["exit"] for c in checks]
 check("check stage ran the spec's commands and the config's check (4)", len(checks) == 4, str(exits))

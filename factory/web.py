@@ -21,7 +21,8 @@ import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from . import config, db, report
+from . import config, db, linear, report
+from . import spec as specmod
 from .config import CODE_ROOT, RUNS, STATE_ROOT
 from .driver import PR_URL, Driver
 from .executor import ExecutorError
@@ -217,40 +218,57 @@ class App:
         """Returns (ticket id, message)."""
         ticket, repo, title = (str(body.get(k, "")).strip() for k in ("ticket", "repo", "title"))
         text = str(body.get("text", "")).strip()
-        if not (repo and text):
-            raise ValueError("Say which repo and describe the task.")
+        kind = body.get("kind", "brief")
+        # A Linear issue id can stand in for the description: the driver takes it from the issue.
+        from_linear = not text and kind == "brief" and linear.is_issue_id(ticket) and bool(linear.token())
+        if not (repo and (text or from_linear)):
+            raise ValueError(
+                "Say which repo and describe the task."
+                if not (linear.is_issue_id(ticket) and kind == "brief")
+                else "Describe the task, or set the LINEAR_API_KEY the factory uses to read the Linear issue."
+            )
         pr_url = str(body.get("pr_url", "")).strip()
         if pr_url and not PR_URL.match(pr_url):  # check first: don't queue a task and then fail on the link
             raise ValueError("That doesn't look like a PR link. Paste the full https:// address.")
         ticket = ticket or self.next_ticket_id()
-        title = title or " ".join(text.split("\n", 1)[0].split())[:80]
-        kind = body.get("kind", "brief")
+        title = title or (
+            " ".join(text.split("\n", 1)[0].split())[:80] if text and not linear.is_issue_id(ticket) else ""
+        )
         agent = body.get("agent", "claude")
-        if not (ticket and repo and title and text):
+        if not (ticket and repo and (title or linear.is_issue_id(ticket)) and (text or from_linear)):
             raise ValueError("Fill in the ticket id, repo path, title and the brief.")
         if kind not in ("brief", "spec") or agent not in ("claude", "fake"):
             raise ValueError("Unknown option.")
         if len(text) > MAX_TEXT:
             raise ValueError("That brief is too long.")
-        with tempfile.NamedTemporaryFile("w", suffix=".md", delete=False) as f:
-            f.write(text + "\n")
+        path = None
+        if text:
+            with tempfile.NamedTemporaryFile("w", suffix=".md", delete=False) as f:
+                f.write(text + "\n")
+            path = f.name
         try:
             conn = db.connect()
             try:
-                _driver(conn).submit(
+                ticket = _driver(conn).submit(
                     ticket,
                     str(Path(repo).expanduser()),
-                    title,
+                    title or None,
                     (body.get("base") or "").strip() or None,
                     (body.get("branch") or "").strip() or None,
-                    f.name if kind == "spec" else None,
-                    f.name if kind == "brief" else None,
+                    path if kind == "spec" else None,
+                    path if kind == "brief" else None,
                     agent,
                 )
             finally:
                 conn.close()
+        except specmod.SpecError:
+            raise ValueError(
+                "That isn't a finished spec: a spec needs 'Acceptance criteria' and 'Done when' sections. "
+                'Choose "A description" instead and the agent will write the spec from it.'
+            ) from None
         finally:
-            os.unlink(f.name)
+            if path:
+                os.unlink(path)
         if pr_url:
             self.set_pr(ticket, pr_url)
         return ticket, self.ensure_driver(f"{ticket} is queued.")

@@ -42,9 +42,31 @@ def dirty(dest: Path) -> bool:
     return bool(git("-c", f"core.excludesFile={GIT_EXCLUDES}", "status", "--porcelain", cwd=dest))
 
 
-def commit_all(dest: Path, message: str) -> None:
+def identity(repo: Path) -> tuple[str, str] | None:
+    """The git author the user's own repo would commit as. Their commits, their name: GitHub (and Vercel,
+    which refuses commits it cannot tie to a team member) only trust an identity linked to a real account."""
+    out = []
+    for key in ("user.name", "user.email"):
+        p = subprocess.run(["git", "config", key], cwd=repo, capture_output=True, text=True)
+        out.append(p.stdout.strip())
+    return (out[0], out[1]) if all(out) else None
+
+
+def identity_env(who: tuple[str, str] | None) -> dict[str, str]:
+    if not who:
+        return {}
+    return {
+        "GIT_AUTHOR_NAME": who[0],
+        "GIT_AUTHOR_EMAIL": who[1],
+        "GIT_COMMITTER_NAME": who[0],
+        "GIT_COMMITTER_EMAIL": who[1],
+    }
+
+
+def commit_all(dest: Path, message: str, who: tuple[str, str] | None = None) -> None:
     git("-c", f"core.excludesFile={GIT_EXCLUDES}", "add", "-A", cwd=dest)
-    git(*DRIVER_IDENTITY, "commit", "--quiet", "--no-verify", "-m", message, cwd=dest)
+    ident = ["-c", f"user.name={who[0]}", "-c", f"user.email={who[1]}"] if who else DRIVER_IDENTITY
+    git(*ident, "commit", "--quiet", "--no-verify", "-m", message, cwd=dest)
 
 
 def head(dest: Path) -> str:

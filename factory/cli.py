@@ -74,15 +74,15 @@ def main(argv: list[str] | None = None) -> int:
     s = sub.add_parser("submit", help="queue a ticket")
     s.add_argument("ticket")
     s.add_argument("--repo", required=True, help="path to the git repository")
-    s.add_argument("--title", required=True)
+    s.add_argument("--title", help="required unless the ticket id is a Linear issue (ENG-1234): taken from Linear")
     s.add_argument("--base", help="ref the work starts from (default: the repo config's base, else HEAD)")
     s.add_argument(
         "--repo-config", help="config/repos/<name>.json to use (default: matched by origin URL; 'none' for none)"
     )
-    s.add_argument("--branch", help="branch to create (default factory/<ticket>); use Linear's gitBranchName")
-    g = s.add_mutually_exclusive_group(required=True)
-    g.add_argument("--spec", help="an approved spec: skips the spec stage and Gate 1")
-    g.add_argument("--brief", help="a brief: the spec stage writes the spec, then Gate 1")
+    s.add_argument("--branch", help="branch to create (default: the Linear issue branch name, else factory/<ticket>)")
+    g = s.add_mutually_exclusive_group()
+    g.add_argument("--spec", help="an approved spec: skips the spec stage")
+    g.add_argument("--brief", help="a brief: the spec stage writes the spec, then it builds")
     s.add_argument(
         "--agent",
         choices=["claude", "fake"],
@@ -91,14 +91,19 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     r = sub.add_parser("run", help="run the scheduler until idle")
-    r.add_argument("--watch", action="store_true", help="keep waiting for gate approvals")
+    r.add_argument("--watch", action="store_true", help="keep running until the queue is empty")
     sub.add_parser("status", help="what is running, queued and waiting on you")
-    a = sub.add_parser("approve", help="pass Gate 1 or Gate 2")
+    a = sub.add_parser(
+        "approve",
+        help="approve a ticket stranded at an old gate (gates are off now)",
+    )
     a.add_argument("ticket")
-    rv = sub.add_parser("revise", help="send a ticket at a gate (or stuck) back with your feedback")
+    pb = sub.add_parser("publish", help="push an approved ticket's branch, open its PR and queue it")
+    pb.add_argument("ticket")
+    rv = sub.add_parser("revise", help="send a ticket that is stuck back with your feedback")
     rv.add_argument("ticket")
     rv.add_argument("--feedback", required=True)
-    j = sub.add_parser("reject", help="stop a ticket at a gate")
+    j = sub.add_parser("reject", help="stop a ticket")
     j.add_argument("ticket")
     j.add_argument("--reason", required=True)
     lg = sub.add_parser("logs", help="logs for one task")
@@ -142,6 +147,8 @@ def main(argv: list[str] | None = None) -> int:
             print(_status(conn, drv))
         elif args.cmd == "approve":
             print(drv.approve(args.ticket))
+        elif args.cmd == "publish":
+            print(drv.publish_ticket(args.ticket))
         elif args.cmd == "revise":
             print(drv.revise(args.ticket, args.feedback))
         elif args.cmd == "reject":

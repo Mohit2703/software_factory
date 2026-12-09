@@ -201,6 +201,109 @@ class TestServer(WebCase):
         status, body = self.call("POST", "/api/submit", {"repo": str(repo), "text": ""})
         self.assertEqual(status, 400)
 
+    def test_empty_brief_with_a_linear_id_is_filled_in_from_linear(self):
+        from factory import linear
+
+        repo = self.tmp / "lrepo"
+        repo.mkdir()
+        subprocess.run(["git", "init", "-q", str(repo)], check=True)
+        cmd = [
+            "git",
+            "-C",
+            str(repo),
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "x",
+        ]
+        subprocess.run(cmd, check=True)
+        issue = linear.Issue(
+            "u", "ENG-7", "Fleet nav fix", "Hide dead links.", "mohit/eng-7-fleet-nav-fix", "https://l/7"
+        )
+        body = {"repo": str(repo), "ticket": "ENG-7", "text": "", "agent": "fake"}
+        with (
+            mock.patch.object(web.App, "start_driver", return_value=False),
+            mock.patch.object(linear, "token", return_value="k"),
+            mock.patch.object(linear, "fetch", return_value=issue),
+        ):
+            status, _ = self.call("POST", "/api/submit", body)
+            self.assertEqual(status, 200)
+            t = self.drv.ticket("ENG-7")
+            self.assertEqual((t["title"], t["branch"]), ("Fleet nav fix", "mohit/eng-7-fleet-nav-fix"))
+            self.assertIn("Hide dead links.", Path(t["brief_path"]).read_text())
+            # an empty brief is still refused for a plain id, for a spec, and when there is no Linear key
+            self.assertEqual(self.call("POST", "/api/submit", {**body, "ticket": "T-9"})[0], 400)
+            self.assertEqual(self.call("POST", "/api/submit", {**body, "ticket": "ENG-8", "kind": "spec"})[0], 400)
+        with mock.patch.object(linear, "token", return_value=None):
+            self.assertEqual(self.call("POST", "/api/submit", {**body, "ticket": "ENG-9"})[0], 400)
+
+    def test_a_note_that_is_not_a_spec_gets_a_plain_explanation(self):
+        repo = self.tmp / "srepo"
+        repo.mkdir()
+        subprocess.run(["git", "init", "-q", str(repo)], check=True)
+        cmd = [
+            "git",
+            "-C",
+            str(repo),
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "x",
+        ]
+        subprocess.run(cmd, check=True)
+        body = {"repo": str(repo), "text": "refer to ENG-3477", "kind": "spec", "agent": "fake", "title": "t"}
+        with mock.patch.object(web.App, "start_driver", return_value=False):
+            status, out = self.call("POST", "/api/submit", body)
+        self.assertEqual(status, 400)
+        msg = json.loads(out)["error"]
+        self.assertIn("Choose", msg)
+        self.assertNotIn("##", msg.replace("'Acceptance criteria'", ""))  # no raw parser text
+
+    def test_typed_note_and_linear_issue_are_combined_and_the_title_is_linears(self):
+        from factory import linear
+
+        repo = self.tmp / "crepo"
+        repo.mkdir()
+        subprocess.run(["git", "init", "-q", str(repo)], check=True)
+        cmd = [
+            "git",
+            "-C",
+            str(repo),
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "x",
+        ]
+        subprocess.run(cmd, check=True)
+        issue = linear.Issue("u", "ENG-7", "Fleet nav fix", "Hide dead links.", "mohit/eng-7-x", "https://l/7")
+        body = {"repo": str(repo), "ticket": "ENG-7", "text": "refer to below linear issue", "agent": "fake"}
+        with (
+            mock.patch.object(web.App, "start_driver", return_value=False),
+            mock.patch.object(linear, "token", return_value="k"),
+            mock.patch.object(linear, "fetch", return_value=issue),
+        ):
+            self.assertEqual(self.call("POST", "/api/submit", body)[0], 200)
+        t = self.drv.ticket("ENG-7")
+        self.assertEqual(t["title"], "Fleet nav fix")
+        brief = Path(t["brief_path"]).read_text()
+        self.assertTrue(brief.startswith("refer to below linear issue"))
+        self.assertIn("Hide dead links.", brief)
+
     def test_pr_link_is_set_shown_cleared_and_validated(self):
         self.ticket("A-1", "gate2", "SPEC")
         url = "https://github.com/org/repo/pull/7"

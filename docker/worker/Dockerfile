@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 # Factory worker: one container per task. Claude Code runs headless as a
 # non-root user behind a default-deny egress firewall. No credentials are baked
-# in; the only secret a run receives is the model credential, at run time.
+# in; the secrets a run receives are the model credential and any tool token listed in mcp_servers, at run time.
 
 ARG NODE_IMAGE=node:24-bookworm-slim
 ARG UV_IMAGE=ghcr.io/astral-sh/uv:0.12.21

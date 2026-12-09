@@ -7,10 +7,10 @@ finished ticket comes with a completion report you read instead of the code.
 
 ```sh
 bin/factory submit ENG-123 --repo ~/code/app --title "Record stop actuals" --brief brief.md
-bin/factory submit ENG-124 --repo ~/code/app --title "..." --spec spec.md   # skips Gate 1
-bin/factory run            # schedule until idle (--watch keeps waiting for approvals)
-bin/factory status         # slots, queue, what's waiting on you
-bin/factory approve ENG-123   # Gate 1 (spec) or Gate 2 (report)
+bin/factory submit ENG-124 --repo ~/code/app --title "..." --spec spec.md   # skips the spec stage
+bin/factory run            # schedule until idle (--watch keeps the driver up)
+bin/factory status         # slots, queue, what needs a human
+bin/factory approve ENG-123   # only for a ticket stranded at an old gate; there are no gates now (approval pushes + opens the PR)
 bin/factory report ENG-123    # the completion report; no id = digest of all tickets
 bin/factory logs ENG-123.build-2
 bin/factory prune --dry-run   # after PRs merge: see what would be cleaned up
@@ -25,12 +25,53 @@ bin/factory web            # http://127.0.0.1:8765
 
 Memory by driver and by executor (live `docker stats` against each task's limit, plus the budget the
 scheduler reserves against), which task runs on which executor, every task's status, and a form that hands
-a ticket to the driver (starting one if none is up). At a gate you can approve, reject, or **send it back
-with feedback** (`factory revise TICKET --feedback "..."`): Gate 1 re-runs the spec stage with your
-words, Gate 2 rebuilds with them. A person's feedback is not counted against `max_build_attempts`.
+a ticket to the driver (starting one if none is up). There are no approval gates: a ticket runs spec → build → check → verify and is marked `approved` on its
+own when verification passes. You can still reject, or **send a stuck ticket back with feedback**
+(`factory revise TICKET --feedback "..."`), which rebuilds with your words. A person's feedback is not counted against `max_build_attempts`.
 Localhost only; POSTs need a per-run token and a matching Host header, because the page can start work.
 
-Pipeline per ticket: `spec → Gate 1 → build → check → verify → Gate 2`.
+**After approval, the PR.** With `open_pr` and `enqueue_pr` set in `config/executors.json` (both on), approval
+pushes the ticket branch to `origin`, opens a non-draft PR into the ticket's base branch with `report.md` as
+the body (title gets the ticket id appended if it is missing), and runs `gh pr merge --auto --squash`, which
+adds it to the merge queue (or turns on auto-merge); GitHub still waits for required checks. It uses your own
+git and `gh` login on the host. If a step fails (no `origin`, no `gh`, not logged in) the ticket stays
+`approved`, the reason is in the log and the `approve` output, and the manual commands are printed. The PR link
+is saved on the ticket. Tickets run with `--agent fake` never publish.
+
+**Linear.** A ticket id shaped like `ENG-1234` is looked up in Linear (key from `LINEAR_API_KEY` or an owner-only
+`~/.config/software-factory/linear-token`; off with `"linear": false`). `bin/factory submit ENG-1234 --repo ...`
+then needs no `--title`, `--brief` or `--branch`: the title, the description (as the brief) and the issue's own
+branch name come from Linear, and anything you type wins. The PR body starts with `Closes ENG-1234`, and when the
+PR is opened the factory comments its link on the issue. Plain ids like `T-1` never touch Linear, and a Linear
+failure after the PR exists is logged and never undoes it.
+
+**Linear stays in step.** For real (`claude`) tickets with a Linear id the factory updates the issue itself: status
+**In Progress** when the spec or build starts, **In Review** plus a comment (PR link, verification result, files
+changed, build attempts) when the PR opens, a comment with the reason when the ticket needs a person, and a comment
+when you reject it. Status names are `linear_states` in `config/executors.json`; a name the team lacks is logged and
+skipped, and the comment is still posted. Merge is left to Linear's GitHub integration (`Closes ENG-1234`). If the
+ticket has no Linear issue (a plain id like `T-3`, or none given) and `linear_create` is on, the factory creates one
+in `linear_team` (ENG), assigned to you, from the brief; the ticket then takes that issue's id, title and branch name.
+If the task cannot be queued after the issue was made, the issue is cancelled with a comment. Fake-agent tickets never
+touch Linear.
+
+**Telling reviewers.** With `notify_slack` on, when a PR is newly opened the factory posts one Slack message to the
+review channel that is just the PR link (no title, no text; a reused PR is not announced again). It uses a Slack
+incoming webhook bound to that channel: put the URL in `~/.config/software-factory/slack-pr-review-webhook`
+(`chmod 600`) or in `SLACK_PR_REVIEW_WEBHOOK`. Without one it logs "no Slack webhook configured" and carries on; a
+Slack failure never undoes the PR. Set either flag to `false` to stop.
+
+**Tools for workers (MCP).** `mcp_servers` in `config/executors.json` lists HTTP MCP servers a worker may use.
+Each entry has a `url`, `env` (the host variable holding its bearer token) and the `stages` that get it. Linear
+(`LINEAR_API_KEY`) and Slack (`SLACK_MCP_TOKEN`, a Slack user OAuth token) are listed for `spec` and `build`,
+read from the shell that starts the driver. For those stages the
+driver writes `/task/mcp.json` (a reference to the variable, never the token), passes the variable into the
+container by name, adds the server's host to the firewall allowlist, and tells the agent to use it only when the
+brief asks (e.g. "create Linear tickets"). `verify` and `check` never get tools. A server whose variable is unset is
+skipped. The worker's token can do whatever that key can in that service, so list only what a brief needs; Gmail
+and Drive are deliberately not listed. Slack messages are sent as the token's owner. Changing `run-task.sh` needs `make build` (image 0.3.3).
+
+Pipeline per ticket: `spec → build → check → verify → approved` (no human gates; read `report.md` after the fact).
 
 | stage  | who | what it proves |
 |--------|-----|----------------|
@@ -99,16 +140,15 @@ reserves its profile plus 1.4 GiB, so on a 6.7 GiB budget only one runs at a tim
 
 ### After the PR merges: `factory prune`
 
-The driver never hears about a merge, so Gate 2 can't clean up the branch. While tickets run,
-each clone is deleted as soon as its task finishes (a failed build's clone is kept until Gate 2
-or reject). `prune` handles what is left:
+The driver never hears about a merge, so approval can't clean up the branch. While tickets run,
+each clone is deleted as soon as its task finishes (a failed build's clone is kept until it is rejected). `prune` handles what is left:
 
 | ticket | what prune does |
 |--------|-----------------|
 | approved, and its branch is now in the base | marks it `merged`, deletes the **local** branch |
 | merged or rejected, older than `--keep-days` (7) | deletes its run folder except `brief.md`, `spec.md`, `report.md`; notes this in the report |
 | rejected | branch kept unless `--rejected-branches` (the log prints the commit to recover it) |
-| anything else (at a gate, needs a human, running) | untouched |
+| anything else (needs a human, running) | untouched |
 
 It also removes stopped or orphaned containers launched from this state root (other state
 roots' containers are left alone).
@@ -118,7 +158,7 @@ roots' containers are left alone).
   (`--no-fetch` to skip).
 - **How "merged" is decided:** merge commit (ancestry), squash (a probe commit of the branch's
   tree compared with `git cherry`; leaves one unreferenced object for `git gc`), or rebase
-  (every commit has an equivalent). Commits pushed after Gate 2 count if the local branch is
+  (every commit has an equivalent). Commits pushed after approval count if the local branch is
   an ancestor of `origin/<branch>` and that was merged.
 - **Never deleted:** a branch checked out in any worktree, a branch that moved since it was
   checked (compare-and-delete), and the remote branch (GitHub or you delete that).
@@ -144,7 +184,7 @@ so it can't be starved. Every task records its peak memory (cgroup `memory.peak`
 log shows it against the limit, which is the data for resizing the profiles.
 
 Disk: a task's clone is deleted as soon as the task is reaped, except a build the agent
-failed (kept for debugging). Approving at Gate 2 or rejecting removes the rest. Logs,
+failed (kept for debugging). Auto-approval or rejecting removes the rest. Logs,
 prompts and outputs are always kept. Builds that passed are safe to delete because their
 commits are already on the ticket branch.
 
@@ -170,7 +210,7 @@ tests/e2e_services.sh /tmp/factory-svc               # repo config with a Redis 
 ```
 
 The e2e runs 7 tickets on 2 slots and ends with 14 pass/fail assertions. It covers: spec stage
-+ Gate 1, verification catching a bug the agent's own tests missed, a ticket that never
+(no gates), verification catching a bug the agent's own tests missed, a ticket that never
 passes, OOM re-queued on heavy, OOM on heavy stopping at a human, a task surviving an OOM kill,
 an overclaiming agent report, the memory budget never being exceeded, and clone cleanup.
 

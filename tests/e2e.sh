@@ -9,7 +9,7 @@ F="$ROOT/bin/factory"
 SPEC="$ROOT/tests/fixtures/spec-mul.md"
 "$ROOT/tests/make_fixture_repo.sh" "$WORK/repo"
 
-$F submit ok-1         --repo "$WORK/repo" --title "Add mul (spec stage + Gate 1)" --brief "$ROOT/tests/fixtures/brief-mul.md" --agent fake
+$F submit ok-1         --repo "$WORK/repo" --title "Add mul (spec stage, no gates)" --brief "$ROOT/tests/fixtures/brief-mul.md" --agent fake
 $F submit verifyfail-1 --repo "$WORK/repo" --title "Add mul (verify catches a bug tests miss)" --spec "$SPEC" --agent fake
 $F submit fail-1       --repo "$WORK/repo" --title "Add mul (always wrong)" --spec "$SPEC" --agent fake
 $F submit oom-1        --repo "$WORK/repo" --title "Add mul (out of memory on standard)" --spec "$SPEC" --agent fake
@@ -19,11 +19,9 @@ $F submit oomsurvive-1 --repo "$WORK/repo" --title "Add mul (a child process OOM
 
 echo; echo "===== run 1 ====="; $F run
 echo; echo "===== status after run 1 ====="; $F status
-echo; echo "===== Gate 1 for ok-1 ====="; $F approve ok-1
-echo; echo "===== run 2 ====="; $F run
+echo; echo "===== run 2 (ok-1 went from spec to build on its own) ====="; $F run
 echo; echo "===== final status ====="; $F status
-echo; echo "===== Gate 2 for ok-1, reject fail-1 (both free their clones) ====="
-$F approve ok-1
+echo; echo "===== reject fail-1 (frees its clone; the others approved themselves) ====="
 $F reject fail-1 --reason "e2e: confirming cleanup"
 echo; echo "===== digest ====="; $F report
 echo; echo "===== assertions ====="

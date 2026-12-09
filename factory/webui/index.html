@@ -60,6 +60,7 @@
                             border-radius: 6px; padding: 6px 8px; width: 100%; }
   textarea { min-height: 80px; resize: vertical; }
   label { display: grid; gap: 3px; font-size: 12px; color: var(--muted); }
+  [hidden] { display: none !important; }
   .actions { border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; margin-top: 10px; display: grid; gap: 8px; }
   .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
   .ev { display: grid; grid-template-columns: 70px 1fr; gap: 8px; padding: 3px 0; font-size: 13px; }
@@ -135,7 +136,7 @@
 <dialog id="new">
   <form id="new-form" method="dialog">
     <h2 style="margin:0">Give the driver a task</h2>
-    <label>Describe the task<textarea name="text" required placeholder="What should be built or fixed, and how you'll know it works." style="min-height:160px"></textarea></label>
+    <label>Describe the task<textarea name="text" placeholder="What should be built or fixed, and how you'll know it works. Leave empty if the ticket id below is a Linear issue (ENG-1234): the title, description and branch come from Linear." style="min-height:160px"></textarea></label>
     <label>Repo path on this machine<input name="repo" list="repos" placeholder="~/code/app" required></label>
     <datalist id="repos"></datalist>
     <label>PR link (optional)<input name="pr_url" type="url" placeholder="https://github.com/org/repo/pull/123"></label>
@@ -152,7 +153,7 @@
     </details>
     <div class="row">
       <label style="flex:1">What I'm giving it
-        <select name="kind"><option value="brief">A description: agent writes the spec, I approve it</option>
+        <select name="kind"><option value="brief">A description: agent writes the spec, then builds it</option>
           <option value="spec">An approved spec: go straight to build</option></select></label>
       <label style="flex:1">Agent
         <select name="agent"><option value="claude">claude (uses your Claude plan token)</option>
@@ -338,7 +339,7 @@ async function renderDetailBody() {
         h("td", {}, x.started_at ? dur((x.ended_at || S.now) - x.started_at) : "—"))))));
   } else if (tab === "brief") body.replaceChildren(text(t.brief, "This ticket was submitted with a spec, so there is no brief."));
   else if (tab === "spec") body.replaceChildren(text(t.spec, "No spec yet."));
-  else if (tab === "report") body.replaceChildren(text(t.report, "No report yet: it is written when the ticket reaches Gate 2 or gets stuck."));
+  else if (tab === "report") body.replaceChildren(text(t.report, "No report yet: it is written when verification finishes or the ticket gets stuck."));
   else if (tab === "logs") {
     if (!logTask || !t.tasks.some((x) => x.id === logTask)) logTask = t.tasks.length ? t.tasks[t.tasks.length - 1].id : null;
     if (!logTask) return body.replaceChildren(h("div", { class: "muted" }, "No tasks yet."));

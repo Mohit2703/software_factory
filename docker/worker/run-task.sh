@@ -25,6 +25,8 @@ else
   args=(-p --output-format json --dangerously-skip-permissions
         --max-turns "${TASK_MAX_TURNS:-60}")
   [[ -n "${TASK_MODEL:-}" ]] && args+=(--model "$TASK_MODEL")
+  # MCP servers the driver chose for this stage (bearer tokens arrive as env vars, never in the file).
+  [[ -r /task/mcp.json ]] && args+=(--mcp-config /task/mcp.json)
   claude "${args[@]}" < "$PROMPT_FILE" > "$OUT/result.json" 2> "$OUT/stderr.log"
   rc=$?
 fi

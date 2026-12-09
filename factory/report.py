@@ -200,9 +200,9 @@ def outcome(task: sqlite3.Row) -> str:
 def _status_line(t: sqlite3.Row) -> str:
     state = t["state"]
     if state == "gate2":
-        return "✅ ready for Gate 2"
+        return "✅ verified, approving"
     if state == "approved":
-        return "✅ approved at Gate 2"
+        return "✅ approved (verified; no human gate)"
     if state == "merged":
         return "✅ merged"
     if state == "needs_human":

@@ -9,10 +9,13 @@ import re
 import shutil
 import sqlite3
 import sys
+import tempfile
 import time
 from pathlib import Path
+from urllib.parse import urlparse
 
-from . import db, gitops, prompts, report, repos
+from . import db, gitops, linear, notify, prompts, report, repos
+from . import publish as publishmod
 from . import spec as specmod
 from .config import FAKE_AGENT, RUNS
 from .executor import ExecutorError, LocalDocker
@@ -50,9 +53,29 @@ def _load_token_file() -> None:
         os.environ["CLAUDE_CODE_OAUTH_TOKEN"] = token
 
 
+def _load_tool_token(name: str, var: str) -> None:
+    """A tool token from ~/.config/software-factory/<name>-token when the variable is unset (owner-only file)."""
+    f = TOKEN_FILE.parent / f"{name}-token"
+    if os.environ.get(var) or not f.exists() or f.stat().st_mode & 0o077:
+        return
+    token = f.read_text().strip()
+    if token:
+        os.environ[var] = token
+
+
 def auth_var() -> str | None:
     _load_token_file()
     return next((v for v in AUTH_VARS if os.environ.get(v)), None)
+
+
+def mcp_config(servers: dict[str, dict]) -> dict:
+    """The --mcp-config file: HTTP servers whose bearer token is read from a variable inside the container."""
+    return {
+        "mcpServers": {
+            name: {"type": "http", "url": m["url"], "headers": {"Authorization": "Bearer ${" + m["env"] + "}"}}
+            for name, m in servers.items()
+        }
+    }
 
 
 TICKET_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
@@ -208,6 +231,67 @@ class Driver:
         self,
         ticket_id: str,
         repo: str,
+        title: str | None,
+        base: str | None,
+        branch: str | None,
+        spec_file: str | None,
+        brief_file: str | None,
+        agent: str,
+        repo_config: str | None = None,
+    ) -> str:
+        """Queue a ticket and return its id (a new Linear issue's id when one had to be created)."""
+        if not TICKET_ID.match(ticket_id):
+            raise ValueError("ticket id: letters, digits, '-' and '_' only")
+        if self.ticket(ticket_id):
+            raise ValueError(f"ticket {ticket_id} already exists")
+        made = None
+        issue = self.linear_issue(ticket_id)
+        if issue:  # the id is a real Linear issue: its title, description and branch name fill what you left out
+            title = title or issue.title
+            branch = branch or issue.branch
+            if not spec_file:
+                # What you typed (if anything) comes first; the issue's own text follows it, so "do ENG-1234" is enough.
+                typed = Path(brief_file).read_text().strip() if brief_file else ""
+                fd, brief_file = tempfile.mkstemp(suffix=".md")
+                with os.fdopen(fd, "w") as f:
+                    f.write((typed + "\n\n---\n\n" if typed else "") + linear.brief_text(issue))
+                made = brief_file
+        if not title:
+            raise ValueError("Give a title (or use a Linear issue id like ENG-1234 and it is taken from Linear).")
+        if not (spec_file or brief_file):
+            raise ValueError("Give a brief or a spec.")
+        created = None
+        if not issue and self.can_create_issue(ticket_id, agent) and (title or brief_file or spec_file):
+            # No Linear issue was given: make one, and the ticket takes its id, title and branch name.
+            src = Path(spec_file or brief_file).read_text() if (spec_file or brief_file) else ""
+            head = " ".join(src.strip().split("\n", 1)[0].split())[:120]
+            try:
+                created = linear.create_issue(self.cfg["linear_team"], title or head, src.strip() or (title or head))
+            except linear.LinearError as e:
+                raise ValueError(f"Could not create the Linear issue: {e}") from None
+            ticket_id, title, branch = created.identifier, title or created.title, branch or created.branch
+        try:
+            self._submit(ticket_id, repo, title, base, branch, spec_file, brief_file, agent, repo_config)
+        except Exception:
+            if created:  # don't leave an issue behind for work that never started
+                self.linear_note(
+                    created.identifier,
+                    "The factory could not start this task, so it is cancelled.",
+                    "canceled",
+                    force=True,
+                )
+            raise
+        finally:
+            if made:
+                os.unlink(made)
+        if created:
+            self.log(f"created Linear {created.identifier}: {created.url}", ticket=ticket_id)
+        return ticket_id
+
+    def _submit(
+        self,
+        ticket_id: str,
+        repo: str,
         title: str,
         base: str | None,
         branch: str | None,
@@ -319,14 +403,136 @@ class Driver:
             self.set_ticket(ticket_id, state="approved")
             self.log("Gate 2 approved", ticket=ticket_id)
             self.cleanup_ticket(ticket_id)
-            rpt = RUNS / ticket_id / "report.md"
-            return (
-                "Approved. The branch is in your repo; to open the draft PR:\n"
-                f"  cd {t['repo']}\n"
-                f"  git push -u origin {t['branch']}\n"
-                f'  gh pr create --draft --head {t["branch"]} --title "{t["title"]}" --body-file {rpt}'
-            )
+            return "Approved. " + self.publish_ticket(ticket_id)
         raise ValueError(f"{ticket_id} is not at a gate (state: {t['state']})")
+
+    def can_create_issue(self, ticket_id: str, agent: str) -> bool:
+        """Real (claude) work with no Linear issue behind it gets one created, when configured."""
+        c = self.cfg
+        return bool(
+            agent == "claude"
+            and c.get("linear")
+            and c.get("linear_create")
+            and c.get("linear_team")
+            and not linear.is_issue_id(ticket_id)
+            and linear.token()
+        )
+
+    def linear_note(
+        self, ticket_id: str, comment: str | None = None, state: str | None = None, force: bool = False
+    ) -> None:
+        """Comment on the ticket's Linear issue and/or move its status. Best effort: a Linear problem is logged only.
+
+        state is a key of `linear_states` ("started", "review", "canceled"). Only real (claude) tickets whose id is a
+        Linear issue are touched; the fake agent and plain ids never reach Linear.
+        """
+        t = self.ticket(ticket_id)
+        if not (self.cfg.get("linear") and linear.is_issue_id(ticket_id) and linear.token()):
+            return
+        if not force and (t is None or t["agent"] != "claude"):
+            return
+        if state and (name := (self.cfg.get("linear_states") or {}).get(state)):
+            try:
+                linear.set_state(ticket_id, name)
+            except linear.LinearError as e:
+                self.log(f"could not move Linear {ticket_id} to {name!r}: {e}", ticket=ticket_id)
+        if comment:  # tried even if the status change failed
+            try:
+                linear.comment(ticket_id, comment)
+            except linear.LinearError as e:
+                self.log(f"could not comment on Linear {ticket_id}: {e}", ticket=ticket_id)
+
+    def completion_summary(self, ticket_id: str) -> str:
+        """One line for the Linear comment: what verification said, what changed, how many build attempts."""
+        bits = []
+        v = self.conn.execute(
+            "SELECT failure_detail FROM tasks WHERE ticket_id = ? AND stage = 'verify' AND state = 'passed' "
+            "ORDER BY rowid DESC LIMIT 1",
+            (ticket_id,),
+        ).fetchone()
+        if v and v["failure_detail"]:
+            bits.append(f"verification {v['failure_detail']}")
+        rpt = RUNS / ticket_id / "report.md"
+        if rpt.exists():
+            m = re.search(r"\d+ files? changed[^\n]*", rpt.read_text())
+            if m:
+                bits.append(m.group(0).strip())
+        n = self.conn.execute(
+            "SELECT COUNT(*) FROM tasks WHERE ticket_id = ? AND stage = 'build'", (ticket_id,)
+        ).fetchone()[0]
+        bits.append(f"{n} build attempt{'s' if n != 1 else ''}")
+        return " · ".join(bits)
+
+    def linear_issue(self, ticket_id: str) -> linear.Issue | None:
+        """The Linear issue behind this ticket id, if it looks like one and a Linear key is set."""
+        if not (self.cfg.get("linear") and linear.is_issue_id(ticket_id) and linear.token()):
+            return None
+        try:
+            issue = linear.fetch(ticket_id)
+        except linear.LinearError as e:
+            raise ValueError(f"{ticket_id} looks like a Linear issue, but: {e}") from None
+        self.log(f"linked to Linear {issue.identifier}: {issue.url}", ticket=ticket_id)
+        return issue
+
+    def mcp_servers(self, stage: str) -> dict[str, dict]:
+        """Configured MCP servers this stage may use and whose token exists on the host."""
+        out = {}
+        for name, m in (self.cfg.get("mcp_servers") or {}).items():
+            _load_tool_token(name, m["env"])
+            if stage in m.get("stages", []) and os.environ.get(m["env"]):
+                out[name] = m
+        return out
+
+    def publish_ticket(self, ticket_id: str) -> str:
+        """Push the approved ticket's branch, open the PR and queue it (per config). Git/gh failures don't raise."""
+        t = self.ticket(ticket_id)
+        if t is None:
+            raise ValueError(f"no ticket {ticket_id}")
+        if t["state"] != "approved":
+            raise ValueError(f"{ticket_id} is not approved (state: {t['state']})")
+        rpt = RUNS / ticket_id / "report.md"
+        body = rpt
+        if self.cfg.get("linear") and linear.is_issue_id(ticket_id):
+            body = RUNS / ticket_id / "pr-body.md"  # Linear's GitHub integration closes the issue on merge
+            body.write_text(f"Closes {ticket_id}\n\n" + rpt.read_text())
+        manual = (
+            "The branch is in your repo; to open the PR yourself:\n"
+            f"  cd {t['repo']}\n"
+            f"  git push -u origin {t['branch']}\n"
+            f'  gh pr create --head {t["branch"]} --title "{t["title"]}" --body-file {rpt}'
+        )
+        if not self.cfg.get("open_pr") or t["agent"] == "fake":
+            return manual
+        try:
+            out = publishmod.publish(
+                t["repo"],
+                t["branch"],
+                t["base_ref"],
+                ticket_id,
+                t["title"],
+                body,
+                enqueue=bool(self.cfg.get("enqueue_pr")),
+            )
+        except publishmod.PublishError as e:
+            self.log(f"could not open the PR: {e}", ticket=ticket_id)
+            return f"The PR was not opened ({e}). " + manual
+        self.set_ticket(ticket_id, pr_url=out["url"])
+        self.log(f"PR opened{' and queued for merge' if out['queued'] else ''}: {out['url']}", ticket=ticket_id)
+        if out.get("created") and self.cfg.get("linear") and linear.is_issue_id(ticket_id) and linear.token():
+            self.linear_note(
+                ticket_id,
+                f"Pull request opened by the factory: {out['url']}\n\n{self.completion_summary(ticket_id)}",
+                "review",
+            )
+        if out.get("created") and self.cfg.get("notify_slack"):
+            try:  # a failed notification never undoes the PR
+                if notify.announce(out["url"]):
+                    self.log("sent the PR link to the review channel on Slack", ticket=ticket_id)
+                else:
+                    self.log("no Slack webhook configured: review channel not told", ticket=ticket_id)
+            except notify.NotifyError as e:
+                self.log(f"could not tell the review channel: {e}", ticket=ticket_id)
+        return f"PR {out['url']}" + (" is in the merge queue." if out["queued"] else " is open.")
 
     def set_pr(self, ticket_id: str, url: str | None) -> None:
         """Attach (or, with an empty value, remove) the ticket's pull request link."""
@@ -384,6 +590,7 @@ class Driver:
             raise ValueError(f"{ticket_id} is not at a gate")
         self.set_ticket(ticket_id, state="rejected", note=reason)
         self.log(f"rejected: {reason}", ticket=ticket_id)
+        self.linear_note(ticket_id, f"Rejected: {reason}")
         self.cleanup_ticket(ticket_id)
 
     # ----- launching -----
@@ -394,8 +601,7 @@ class Driver:
         if stage != "check" and t["agent"] == "claude" and not auth_var():
             raise LaunchBlocked(
                 "no Claude credential: export CLAUDE_CODE_OAUTH_TOKEN (your Claude plan, from `claude setup-token`) "
-                "or ANTHROPIC_API_KEY (billed per call: name the credit that pays for it). It is the one secret "
-                "workers get."
+                "or ANTHROPIC_API_KEY (billed per call: name the credit that pays for it)."
             )
 
         run_dir = Path(task["run_dir"])
@@ -418,7 +624,12 @@ class Driver:
         (task_dir / "meta.json").write_text(json.dumps(meta, indent=2))
         spec_text = Path(t["spec_path"]).read_text() if t["spec_path"] else ""
         rc = self.repo_cfg(t)
-        common = {"TICKET_ID": t["id"], "TITLE": t["title"], "REPO_NOTES": prompts.repo_block(rc)}
+        mcp = self.mcp_servers(stage) if t["agent"] == "claude" else {}
+        common = {
+            "TICKET_ID": t["id"],
+            "TITLE": t["title"],
+            "REPO_NOTES": prompts.repo_block(rc) + prompts.tools_block(list(mcp)),
+        }
         if stage == "spec":
             prompt = prompts.render(
                 "spec",
@@ -445,6 +656,7 @@ class Driver:
             (task_dir / "prompt.md").write_text(prompt)
 
         env = {"TASK_MAX_TURNS": str(self.cfg["max_turns"])}
+        env.update(gitops.identity_env(gitops.identity(Path(t["repo"]))))  # commits carry the user's own identity
         services = rc.services_for(stage) if rc else []
         if rc:
             env.update(rc.env)
@@ -456,6 +668,13 @@ class Driver:
             if setup:
                 (task_dir / "setup.sh").write_text(SETUP_PRELUDE + "\n".join(setup) + "\n")
         pass_env: list[str] = []
+        if stage != "check" and mcp:
+            (task_dir / "mcp.json").write_text(json.dumps(mcp_config(mcp), indent=2))
+            domains = [d for d in env.get("FACTORY_EXTRA_DOMAINS", "").split(",") if d]
+            env["FACTORY_EXTRA_DOMAINS"] = ",".join(
+                dict.fromkeys(domains + [urlparse(m["url"]).hostname for m in mcp.values()])
+            )
+            pass_env += [m["env"] for m in mcp.values()]  # by name: the token never reaches a command line
         if stage != "check":
             if t["agent"] == "fake":
                 shutil.copy(FAKE_AGENT, task_dir / "agent.sh")
@@ -463,8 +682,8 @@ class Driver:
                 env["FACTORY_AGENT"] = "script"
             else:
                 env["TASK_MODEL"] = STAGE_MODEL[stage]
-                pass_env = [auth_var()]  # one credential, by name: the value never reaches a command line
-                if pass_env[0] == "CLAUDE_CODE_OAUTH_TOKEN":
+                pass_env.append(auth_var())  # one credential, by name: the value never reaches a command line
+                if pass_env[-1] == "CLAUDE_CODE_OAUTH_TOKEN":
                     env["FACTORY_AUTH"] = "plan"
 
         _open_perms(run_dir)
@@ -493,6 +712,8 @@ class Driver:
             self.add_note(task["id"], "plan_auth")
         extra = f" + {', '.join(s.name for s in services)}" if services else ""
         self.log(f"▶ started ({self.mem(task['profile'])}{extra})", ticket=t["id"], task=task["id"])
+        if stage in ("spec", "build"):
+            self.linear_note(t["id"], state="started")
 
     def wait_ready(self, task: sqlite3.Row, services: list[repos.Service], timeout: float = 120) -> None:
         """Block until every service's readiness command passes. Postgres takes a few seconds."""
@@ -646,6 +867,7 @@ class Driver:
 
     def needs_human(self, ticket_id: str, note: str) -> None:
         self.set_ticket(ticket_id, state="needs_human", note=note)
+        self.linear_note(ticket_id, f"The factory stopped and needs a person: {note}")
         path = report.write(self.conn, ticket_id)
         self.log(f"🔴 needs a human: {note}. Report: {path}", ticket=ticket_id)
 
@@ -667,7 +889,8 @@ class Driver:
         dest.write_text(text)
         self.pass_task(task, f"{len(parsed.criteria)} criteria, {len(parsed.done_when)} check(s)")
         self.set_ticket(task["ticket_id"], spec_path=str(dest), state="gate1")
-        self.log(f"⏸ Gate 1: read {dest}, then `factory approve {task['ticket_id']}`", ticket=task["ticket_id"])
+        self.log(f"Gate 1 removed: spec at {dest} goes straight to build", ticket=task["ticket_id"])
+        self.approve(task["ticket_id"])
 
     def on_build(self, task: sqlite3.Row, code: int) -> None:
         t = self.ticket(task["ticket_id"])
@@ -682,7 +905,9 @@ class Driver:
 
         auto_commit = False
         if gitops.dirty(repo_dir):
-            gitops.commit_all(repo_dir, f"{t['id']}: changes the agent left uncommitted")
+            gitops.commit_all(
+                repo_dir, f"{t['id']}: changes the agent left uncommitted", gitops.identity(Path(t["repo"]))
+            )
             auto_commit = True
         head = gitops.head(repo_dir)
         if head == t["base_sha"]:
@@ -744,7 +969,8 @@ class Driver:
         self.pass_task(task, note)
         self.set_ticket(t["id"], state="gate2")
         path = report.write(self.conn, t["id"])
-        self.log(f"⏸ Gate 2: report at {path}", ticket=t["id"])
+        self.log(f"Gate 2 removed: report at {path}, ticket approved automatically", ticket=t["id"])
+        self.approve(t["id"])
 
     # ----- the loop -----
 

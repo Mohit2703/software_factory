@@ -1,6 +1,6 @@
 """`factory prune`: clean up after tickets that are finished.
 
-The driver never hears about a merge on GitHub, so this checks for it. A ticket approved at Gate 2
+The driver never hears about a merge on GitHub, so this checks for it. A ticket approved
 whose branch is now in the base branch (merged, squashed or rebased) becomes `merged` and loses its
 local branch. Merged and rejected tickets, once older than --keep-days, lose their run folders
 except the spec, brief and report. Leftover containers from this state root are removed.

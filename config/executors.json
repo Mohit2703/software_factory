@@ -1,10 +1,28 @@
 {
-  "image": "factory-worker:0.3.2",
+  "image": "factory-worker:0.3.3",
   "max_concurrent": 2,
   "max_build_attempts": 2,
   "max_turns": 60,
   "memory_headroom": "1g",
   "memory_budget": null,
+  "mcp_servers": {
+    "linear": {
+      "url": "https://mcp.linear.app/mcp",
+      "env": "LINEAR_API_KEY",
+      "stages": ["spec", "build"]
+    },
+    "slack": {
+      "url": "https://mcp.slack.com/mcp",
+      "env": "SLACK_MCP_TOKEN",
+      "stages": ["spec", "build"]
+    }
+  },
+  "open_pr": true,
+  "enqueue_pr": true,
+  "notify_slack": true,
+  "linear": true,
+  "linear_create": true,
+  "linear_team": "ENG",
   "profiles": {
     "standard": {
       "cpus": 2,
