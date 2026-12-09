@@ -56,6 +56,7 @@ def auth_var() -> str | None:
 
 
 TICKET_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+PR_URL = re.compile(r"^https://[^\s<>\"']{3,300}$")  # https only: it becomes a link on the web page
 
 
 # Runs before the repo's setup commands in /task/setup.sh: wait for each service's port.
@@ -326,6 +327,56 @@ class Driver:
                 f'  gh pr create --draft --head {t["branch"]} --title "{t["title"]}" --body-file {rpt}'
             )
         raise ValueError(f"{ticket_id} is not at a gate (state: {t['state']})")
+
+    def set_pr(self, ticket_id: str, url: str | None) -> None:
+        """Attach (or, with an empty value, remove) the ticket's pull request link."""
+        if self.ticket(ticket_id) is None:
+            raise ValueError(f"no ticket {ticket_id}")
+        url = (url or "").strip()
+        if url and not PR_URL.match(url):
+            raise ValueError("That doesn't look like a PR link. Paste the full https:// address.")
+        self.set_ticket(ticket_id, pr_url=url or None)
+        self.log(f"PR link {'set: ' + url if url else 'removed'}", ticket=ticket_id)
+
+    def revise(self, ticket_id: str, feedback: str) -> str:
+        """Send a ticket back with the reviewer's words: re-spec at Gate 1, rebuild at Gate 2 or when stuck.
+
+        A person asking for changes is not a failed attempt, so this is not capped by max_build_attempts.
+        """
+        t = self.ticket(ticket_id)
+        if t is None:
+            raise ValueError(f"no ticket {ticket_id}")
+        feedback = feedback.strip()
+        if not feedback:
+            raise ValueError("Say what should change.")
+        if t["state"] == "gate1":
+            old = Path(t["spec_path"]).read_text() if t["spec_path"] else ""
+            last = self.conn.execute(
+                "SELECT MAX(attempt) FROM tasks WHERE ticket_id = ? AND stage = 'spec'", (ticket_id,)
+            ).fetchone()[0]
+            self.set_ticket(ticket_id, state="spec")
+            self.log(f"changes requested at Gate 1: {feedback[:300]}", ticket=ticket_id)
+            self.new_task(
+                ticket_id,
+                "spec",
+                (last or 0) + 1,
+                feedback=f"The spec you wrote:\n\n{old}\n\nThe reviewer asks for these changes:\n\n{feedback}",
+            )
+            return "Sent back to the spec stage."
+        if t["state"] in ("gate2", "needs_human") and t["spec_path"]:
+            done = self.conn.execute(
+                "SELECT MAX(attempt) FROM tasks WHERE ticket_id = ? AND stage = 'build'", (ticket_id,)
+            ).fetchone()[0]
+            self.set_ticket(ticket_id, state="build", note=None)
+            self.log(f"changes requested: {feedback[:300]}", ticket=ticket_id)
+            self.new_task(
+                ticket_id,
+                "build",
+                (done or 0) + 1,
+                feedback=f"The reviewer read the result and asks for these changes:\n\n{feedback}",
+            )
+            return "Sent back to build."
+        raise ValueError(f"{ticket_id} is not waiting on you for changes (state: {t['state']}).")
 
     def reject(self, ticket_id: str, reason: str) -> None:
         t = self.ticket(ticket_id)

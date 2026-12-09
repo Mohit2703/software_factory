@@ -1,0 +1,386 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Software factory</title>
+<style>
+  :root {
+    --bg: #f6f7f9; --panel: #fff; --ink: #1c2330; --muted: #667085; --line: #e3e6eb;
+    --accent: #2f5fd0; --ok: #1f8a4c; --warn: #b7791f; --bad: #c0392b; --track: #e9ecf1;
+    --mono: ui-monospace, SFMono-Regular, Menlo, monospace;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #12151b; --panel: #1a1f28; --ink: #e6e9ef; --muted: #8b93a3; --line: #2a303c;
+            --accent: #7aa2ff; --ok: #4cc38a; --warn: #e0a84a; --bad: #ff7a6b; --track: #262c37; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink); font: 14px/1.45 system-ui, sans-serif; }
+  header { display: flex; align-items: center; gap: 12px; padding: 12px 20px; border-bottom: 1px solid var(--line);
+           background: var(--panel); position: sticky; top: 0; z-index: 5; flex-wrap: wrap; }
+  header h1 { font-size: 16px; margin: 0; margin-right: auto; }
+  main { max-width: 1280px; margin: 0 auto; padding: 16px 20px 60px; display: grid; gap: 16px; }
+  section { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 14px 16px; }
+  h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); margin: 0 0 10px; }
+  .grid2 { display: grid; grid-template-columns: 1.4fr 1fr; gap: 16px; }
+  @media (max-width: 900px) { .grid2 { grid-template-columns: 1fr; } }
+  .pill { display: inline-block; padding: 2px 9px; border-radius: 999px; font-size: 12px; border: 1px solid var(--line);
+          color: var(--muted); white-space: nowrap; }
+  .pill.ok { color: var(--ok); border-color: var(--ok); } .pill.warn { color: var(--warn); border-color: var(--warn); }
+  .pill.bad { color: var(--bad); border-color: var(--bad); } .pill.acc { color: var(--accent); border-color: var(--accent); }
+  button { font: inherit; padding: 5px 12px; border-radius: 6px; border: 1px solid var(--line); background: var(--panel);
+           color: var(--ink); cursor: pointer; }
+  button:hover { border-color: var(--accent); }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  button.danger { color: var(--bad); }
+  button:disabled { opacity: .5; cursor: default; }
+  .muted { color: var(--muted); } .mono { font-family: var(--mono); font-size: 12.5px; }
+  table { border-collapse: collapse; width: 100%; }
+  th { text-align: left; font-weight: 600; color: var(--muted); font-size: 12px; padding: 4px 8px; border-bottom: 1px solid var(--line); }
+  td { padding: 6px 8px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  tr.click { cursor: pointer; } tr.click:hover td { background: var(--bg); } tr.sel td { background: var(--bg); }
+  .bar { height: 10px; background: var(--track); border-radius: 5px; position: relative; overflow: hidden; }
+  .bar > i { position: absolute; left: 0; top: 0; bottom: 0; border-radius: 5px; }
+  .bar > i.reserved { background: var(--accent); opacity: .25; }
+  .bar > i.use { background: var(--accent); }
+  .bar > i.use.hot { background: var(--warn); } .bar > i.use.crit { background: var(--bad); }
+  .barlabel { display: flex; justify-content: space-between; font-size: 12px; margin-top: 3px; color: var(--muted); }
+  .execs { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 12px; }
+  .exec { border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; display: grid; gap: 6px; }
+  .exec.idle { border-style: dashed; color: var(--muted); align-content: center; text-align: center; min-height: 90px; }
+  .exec .top { display: flex; justify-content: space-between; gap: 8px; align-items: baseline; }
+  .exec a { color: var(--accent); cursor: pointer; text-decoration: none; font-weight: 600; word-break: break-all; }
+  .svc { font-size: 12px; color: var(--muted); }
+  .tabs { display: flex; gap: 4px; border-bottom: 1px solid var(--line); margin: 10px 0; flex-wrap: wrap; }
+  .tabs button { border: 0; border-bottom: 2px solid transparent; border-radius: 0; background: none; }
+  .tabs button.on { border-bottom-color: var(--accent); color: var(--accent); }
+  pre { margin: 0; white-space: pre-wrap; word-break: break-word; font: 12.5px/1.5 var(--mono); max-height: 420px; overflow: auto;
+        background: var(--bg); padding: 10px; border-radius: 6px; }
+  textarea, input, select { font: inherit; color: var(--ink); background: var(--bg); border: 1px solid var(--line);
+                            border-radius: 6px; padding: 6px 8px; width: 100%; }
+  textarea { min-height: 80px; resize: vertical; }
+  label { display: grid; gap: 3px; font-size: 12px; color: var(--muted); }
+  .actions { border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; margin-top: 10px; display: grid; gap: 8px; }
+  .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  .ev { display: grid; grid-template-columns: 70px 1fr; gap: 8px; padding: 3px 0; font-size: 13px; }
+  dialog { border: 1px solid var(--line); border-radius: 10px; background: var(--panel); color: var(--ink); width: min(620px, 94vw); padding: 18px; }
+  dialog::backdrop { background: #0006; }
+  form { display: grid; gap: 10px; }
+  #toast { position: fixed; bottom: 18px; left: 50%; transform: translateX(-50%); background: var(--ink); color: var(--bg);
+           padding: 8px 14px; border-radius: 8px; opacity: 0; transition: opacity .2s; pointer-events: none; max-width: 90vw; }
+  #toast.show { opacity: 1; } #toast.err { background: var(--bad); color: #fff; }
+  .banner { padding: 8px 12px; border-radius: 6px; border: 1px solid var(--warn); color: var(--warn); }
+</style>
+</head>
+<body>
+<header>
+  <h1>Software factory</h1>
+  <span id="p-docker" class="pill">docker…</span>
+  <span id="p-driver" class="pill">driver…</span>
+  <button class="primary" id="new-btn">Give the driver a task</button>
+</header>
+<main>
+  <div id="banners"></div>
+
+  <div class="grid2">
+    <section>
+      <h2>Memory</h2>
+      <div id="mem-total"></div>
+      <h2 style="margin-top:16px">Drivers</h2>
+      <div id="drivers"></div>
+    </section>
+    <section>
+      <h2>Waiting</h2>
+      <div id="queue"></div>
+    </section>
+  </div>
+
+  <section>
+    <h2>Executors <span class="muted" id="exec-count"></span></h2>
+    <div class="execs" id="execs"></div>
+  </section>
+
+  <section>
+    <h2>Tickets</h2>
+    <div style="overflow-x:auto"><table id="tickets"></table></div>
+  </section>
+
+  <section id="detail" hidden>
+    <div class="row">
+      <h2 style="margin:0" id="d-title"></h2><span id="d-state" class="pill"></span>
+      <button style="margin-left:auto" id="d-close">Close</button>
+    </div>
+    <div class="muted" id="d-sub"></div>
+    <div class="row" style="margin-top:8px">
+      <span id="d-pr-link"></span>
+      <input id="d-pr" type="url" placeholder="Paste the PR link (https://github.com/…/pull/123)" style="flex:1;min-width:240px;width:auto">
+      <button id="d-pr-save">Save PR link</button>
+    </div>
+
+    <div class="actions" id="d-actions" hidden>
+      <div id="d-prompt"></div>
+      <textarea id="d-text" placeholder="Your message to the agent: what should change, or why you are rejecting."></textarea>
+      <div class="row">
+        <button class="primary" id="a-approve">Approve</button>
+        <button id="a-revise">Send back with this feedback</button>
+        <button class="danger" id="a-reject">Reject with this reason</button>
+      </div>
+    </div>
+
+    <div class="tabs" id="tabs"></div>
+    <div id="d-body"></div>
+  </section>
+</main>
+
+<dialog id="new">
+  <form id="new-form" method="dialog">
+    <h2 style="margin:0">Give the driver a task</h2>
+    <label>Describe the task<textarea name="text" required placeholder="What should be built or fixed, and how you'll know it works." style="min-height:160px"></textarea></label>
+    <label>Repo path on this machine<input name="repo" list="repos" placeholder="~/code/app" required></label>
+    <datalist id="repos"></datalist>
+    <label>PR link (optional)<input name="pr_url" type="url" placeholder="https://github.com/org/repo/pull/123"></label>
+    <details>
+      <summary class="muted">Optional: ticket id, title, base, branch</summary>
+      <div class="row" style="margin-top:8px">
+        <label style="flex:1">Ticket id<input name="ticket" placeholder="auto: T-1, T-2…" pattern="[A-Za-z0-9_\-]+"></label>
+        <label style="flex:2">Title<input name="title" placeholder="auto: first line of the description"></label>
+      </div>
+      <div class="row" style="margin-top:8px">
+        <label style="flex:1">Base ref<input name="base" placeholder="repo default"></label>
+        <label style="flex:1">Branch<input name="branch" placeholder="factory/&lt;ticket&gt;"></label>
+      </div>
+    </details>
+    <div class="row">
+      <label style="flex:1">What I'm giving it
+        <select name="kind"><option value="brief">A description: agent writes the spec, I approve it</option>
+          <option value="spec">An approved spec: go straight to build</option></select></label>
+      <label style="flex:1">Agent
+        <select name="agent"><option value="claude">claude (uses your Claude plan token)</option>
+          <option value="fake">fake (scripted, no model calls)</option></select></label>
+    </div>
+    <div class="row" style="justify-content:flex-end">
+      <button type="button" id="new-cancel">Cancel</button>
+      <button class="primary" type="submit" id="new-go">Queue it</button>
+    </div>
+  </form>
+</dialog>
+<div id="toast"></div>
+
+<script>
+const TOKEN = "__TOKEN__";
+const $ = (id) => document.getElementById(id);
+const GiB = 1024 ** 3, MiB = 1024 ** 2;
+
+function h(tag, attrs, ...kids) {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (k === "class") e.className = v;
+    else if (k.startsWith("on")) e.addEventListener(k.slice(2), v);
+    else if (v !== false && v != null) e.setAttribute(k, v === true ? "" : v);
+  }
+  for (const k of kids.flat()) if (k != null) e.append(k.nodeType ? k : document.createTextNode(String(k)));
+  return e;
+}
+const mem = (n) => n == null ? "—" : n >= GiB ? (n / GiB).toFixed(1) + " GiB" : (n / MiB).toFixed(0) + " MiB";
+const dur = (s) => { s = Math.max(0, Math.round(s)); const m = Math.floor(s / 60), x = s % 60;
+  return m >= 60 ? `${Math.floor(m / 60)}h ${m % 60}m` : m ? `${m}m ${x}s` : `${x}s`; };
+const clock = (t) => new Date(t * 1000).toLocaleTimeString([], { hour12: false });
+
+function toast(msg, err) {
+  const t = $("toast"); t.textContent = msg; t.className = "show" + (err ? " err" : "");
+  clearTimeout(toast.t); toast.t = setTimeout(() => t.className = "", err ? 6000 : 3500);
+}
+async function api(path, body) {
+  const opt = body === undefined ? {} : { method: "POST", headers: { "X-Factory-Token": TOKEN, "Content-Type": "application/json" }, body: JSON.stringify(body) };
+  let r;
+  try { r = await fetch(path, opt); } catch { throw new Error("Can't reach the factory page. Is `factory web` still running?"); }
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(j.error || "Something went wrong. Try again.");
+  return j;
+}
+async function act(path, body) {
+  try { const j = await api(path, body); toast(j.message || "Done."); refresh(); return j; }
+  catch (e) { toast(e.message, true); return false; }
+}
+
+function bar(used, limit, reserved) {
+  const pct = limit ? Math.min(100, used / limit * 100) : 0;
+  const b = h("div", { class: "bar" });
+  if (reserved != null && limit) b.append(h("i", { class: "reserved", style: `width:${Math.min(100, reserved / limit * 100)}%` }));
+  if (used != null) b.append(h("i", { class: "use" + (pct >= 90 ? " crit" : pct >= 70 ? " hot" : ""), style: `width:${pct}%` }));
+  return b;
+}
+
+function prLink(url) {
+  if (!url || !url.startsWith("https://")) return "";
+  const m = url.match(/\/pull\/(\d+)/);
+  return h("a", { href: url, target: "_blank", rel: "noopener noreferrer", onclick: (e) => e.stopPropagation() }, m ? "PR #" + m[1] : "PR");
+}
+const STATE_LABEL = { spec: "writing spec", gate1: "waiting: approve spec", build: "building", gate2: "waiting: approve result",
+  approved: "approved", merged: "merged", rejected: "rejected", needs_human: "needs a human" };
+const STATE_CLASS = { gate1: "warn", gate2: "warn", needs_human: "bad", rejected: "bad", approved: "ok", merged: "ok", build: "acc", spec: "acc" };
+const TASK_CLASS = { passed: "ok", failed: "bad", running: "acc", ready: "" };
+
+let S = null, selected = null, tab = "timeline", logTask = null, detailKey = null, detailTicket = null, D = null;
+
+function renderState() {
+  const s = S, d = s.docker;
+  $("p-docker").textContent = d.error ? "Docker not reachable" : `Docker ${mem(d.capacity)}`;
+  $("p-docker").className = "pill " + (d.error ? "bad" : "ok");
+  const dr = s.drivers.length;
+  $("p-driver").textContent = dr ? `driver running (${dr})` : "no driver running";
+  $("p-driver").className = "pill " + (dr ? "ok" : "warn");
+
+  const banners = [];
+  if (d.error) banners.push(h("div", { class: "banner" }, "Docker isn't answering, so memory readings and new tasks are unavailable. Start Docker Desktop and this page recovers by itself."));
+  if (s.needs_driver) banners.push(h("div", { class: "banner" }, `${s.queue.length} task(s) are queued but no driver is running. `, h("button", { onclick: () => act("/api/driver", {}) }, "Start the driver")));
+  if (dr > 1) banners.push(h("div", { class: "banner" }, "More than one driver is running. They can launch the same task twice; stop all but one."));
+  $("banners").replaceChildren(...banners);
+
+  // memory
+  const m = s.memory;
+  $("mem-total").replaceChildren(
+    h("div", { class: "muted", style: "margin-bottom:6px" }, "Docker memory the factory may use (dark = in use right now, light = reserved by running tasks' limits)"),
+    m.budget ? bar(m.in_use, m.budget, m.reserved) : h("div", { class: "muted" }, "unknown until Docker answers"),
+    h("div", { class: "barlabel" }, h("span", {}, `in use ${mem(m.in_use)} · reserved ${mem(m.reserved)}`), h("span", {}, `budget ${mem(m.budget)} of ${mem(d.capacity)} Docker memory`)),
+  );
+
+  // drivers
+  const rows = s.drivers.map((p) => h("tr", {}, h("td", { class: "mono" }, p.pid), h("td", {}, "driver"), h("td", {}, dur(p.uptime)), h("td", {}, mem(p.rss))));
+  if (s.web_rss) rows.push(h("tr", {}, h("td", { class: "mono" }, "—"), h("td", {}, "this web page"), h("td", {}, ""), h("td", {}, mem(s.web_rss))));
+  $("drivers").replaceChildren(
+    s.drivers.length ? h("table", {}, h("tr", {}, h("th", {}, "PID"), h("th", {}, "What"), h("th", {}, "Up"), h("th", {}, "Memory (RSS)")), rows)
+      : h("div", { class: "row" }, h("span", { class: "muted" }, "No driver process. Tasks only run while one is up."), h("button", { onclick: () => act("/api/driver", {}) }, "Start driver"), s.web_rss ? h("span", { class: "muted" }, `web page uses ${mem(s.web_rss)}`) : null),
+  );
+
+  // executors
+  const cards = s.executors.map((e) => h("div", { class: "exec" },
+    h("div", { class: "top" }, h("a", { onclick: () => select(e.ticket) }, e.task), h("span", { class: "pill acc" }, e.stage)),
+    h("div", { class: "muted" }, `${e.profile} · attempt ${e.attempt} · running ${e.started_at ? dur(s.now - e.started_at) : "—"}`),
+    e.used == null ? h("div", { class: "muted" }, "memory reading not available yet") : bar(e.used, e.limit),
+    h("div", { class: "barlabel" }, h("span", {}, `${mem(e.used)} of ${mem(e.limit)}` + (e.used != null && e.limit ? ` (${Math.round(e.used / e.limit * 100)}%)` : "")), h("span", {}, `reserved ${mem(e.reserved)}`)),
+    ...e.services.map((v) => h("div", { class: "svc" }, `service ${v.name.split("-").pop()}: ${mem(v.used)} of ${mem(v.limit)}`)),
+    h("div", { class: "svc mono" }, e.container),
+  ));
+  for (let i = s.executors.length; i < s.slots; i++) cards.push(h("div", { class: "exec idle" }, "idle slot"));
+  $("execs").replaceChildren(...cards);
+  $("exec-count").textContent = `${s.executors.length} of ${s.slots} slots busy`;
+
+  // queue
+  $("queue").replaceChildren(
+    s.queue.length ? h("div", {}, s.queue_waiting ? h("div", { class: "muted", style: "margin-bottom:6px" }, `Next task is waiting: ${s.queue_waiting}.`) : null,
+      h("table", {}, h("tr", {}, h("th", {}, "Task"), h("th", {}, "Stage"), h("th", {}, "Profile")),
+        s.queue.map((q) => h("tr", { class: "click", onclick: () => select(q.ticket) }, h("td", {}, q.task), h("td", {}, q.stage), h("td", {}, q.profile)))))
+      : h("div", { class: "muted" }, "Nothing queued."),
+    ...(s.driver_log && !dr ? [h("div", { class: "muted", style: "margin-top:10px" }, "Last driver output:"), h("pre", {}, s.driver_log)] : []),
+  );
+
+  // tickets
+  $("tickets").replaceChildren(
+    h("tr", {}, ["Ticket", "Title", "State", "PR", "Latest task", "Attempt", "Updated"].map((c) => h("th", {}, c))),
+    ...(s.tickets.length ? s.tickets.map((t) => h("tr", { class: "click" + (t.id === selected ? " sel" : ""), onclick: () => select(t.id) },
+      h("td", {}, h("b", {}, t.id)), h("td", {}, t.title),
+      h("td", {}, h("span", { class: "pill " + (STATE_CLASS[t.state] || "") }, STATE_LABEL[t.state] || t.state)),
+      h("td", {}, prLink(t.pr_url)),
+      h("td", { class: "mono" }, t.latest ? `${t.latest.id} (${t.latest.state})` : "—"),
+      h("td", {}, `${t.attempt}/${t.max_attempts}`), h("td", { class: "muted" }, dur(s.now - t.updated_at) + " ago")))
+      : [h("tr", {}, h("td", { colspan: 7, class: "muted" }, "No tickets yet. Give the driver a task."))]),
+  );
+  const repos = [...new Set(s.tickets.map((t) => t.repo))];
+  $("repos").replaceChildren(...repos.map((r) => h("option", { value: r })));
+}
+
+// ----- ticket detail and interaction -----
+
+function select(id) { selected = id; tab = "timeline"; detailKey = null; detailTicket = null; $("detail").hidden = false; refreshDetail().then(() => $("detail").scrollIntoView({ behavior: "smooth" })); renderState(); }
+
+async function refreshDetail() {
+  if (!selected) return;
+  try { D = await api("/api/ticket/" + encodeURIComponent(selected)); } catch (e) { return toast(e.message, true); }
+  const t = D;
+  $("d-title").textContent = `${t.id}: ${t.title}`;
+  $("d-state").textContent = STATE_LABEL[t.state] || t.state;
+  $("d-state").className = "pill " + (STATE_CLASS[t.state] || "");
+  $("d-sub").textContent = `${t.repo} · branch ${t.branch} · base ${t.base_sha.slice(0, 7)}${t.head_sha ? " → " + t.head_sha.slice(0, 7) : ""} · ${t.agent} agent` + (t.note ? ` · ${t.note}` : "");
+
+  $("d-pr-link").replaceChildren(prLink(t.pr_url) || "");
+  if (detailTicket !== t.id) $("d-pr").value = t.pr_url || "";   // never overwrite a link being typed
+  const key = t.id + t.state + t.tasks.length;
+  if (key !== detailKey) {   // rebuild the controls only when something changed, so typing isn't wiped
+    detailKey = key;
+    const gate = { gate1: "The spec is ready. Read it in the Spec tab. Approve it to start the build, or tell the agent what to change.",
+      gate2: "The build passed its checks and verification. Read the Report tab. Approve it, or tell the agent what to change.",
+      needs_human: "The factory stopped on this ticket and needs you. Send it back with guidance, or reject it." }[t.state];
+    $("d-actions").hidden = !gate;
+    $("d-prompt").textContent = gate || "";
+    $("a-approve").hidden = t.state === "needs_human";
+    $("a-revise").hidden = !(t.state === "gate1" || t.state === "gate2" || (t.state === "needs_human" && t.spec));
+    if (detailTicket !== t.id) $("d-text").value = "";   // keep a half-typed message when only the task list changed
+    detailTicket = t.id;
+    const names = ["timeline", "tasks", "brief", "spec", "report", "logs"];
+    $("tabs").replaceChildren(...names.map((n) => h("button", { class: n === tab ? "on" : "", onclick: () => { tab = n; detailKey = null; renderDetailBody(); renderTabs(); } }, n[0].toUpperCase() + n.slice(1))));
+  }
+  renderDetailBody();
+}
+function renderTabs() { [...$("tabs").children].forEach((b) => b.className = b.textContent.toLowerCase() === tab ? "on" : ""); }
+
+async function renderDetailBody() {
+  const t = D, body = $("d-body");
+  if (!t) return;
+  const text = (v, empty) => v ? h("pre", {}, v) : h("div", { class: "muted" }, empty);
+  if (tab === "timeline") {
+    body.replaceChildren(...(t.events.length ? t.events.map((e) => h("div", { class: "ev" }, h("span", { class: "muted mono" }, clock(e.ts)), h("span", {}, e.task ? h("b", {}, e.task + "  ") : "", e.msg))) : [h("div", { class: "muted" }, "Nothing logged yet.")]));
+  } else if (tab === "tasks") {
+    body.replaceChildren(h("div", { style: "overflow-x:auto" }, h("table", {},
+      h("tr", {}, ["Task", "Status", "Outcome", "Profile", "Memory peak / limit", "Time"].map((c) => h("th", {}, c))),
+      t.tasks.map((x) => h("tr", {}, h("td", { class: "mono" }, x.id), h("td", {}, h("span", { class: "pill " + (TASK_CLASS[x.state] || "") }, x.state)),
+        h("td", {}, x.outcome), h("td", {}, x.profile), h("td", {}, x.peak_mem ? `${mem(x.peak_mem)} / ${mem(x.mem_limit)}` : "—"),
+        h("td", {}, x.started_at ? dur((x.ended_at || S.now) - x.started_at) : "—"))))));
+  } else if (tab === "brief") body.replaceChildren(text(t.brief, "This ticket was submitted with a spec, so there is no brief."));
+  else if (tab === "spec") body.replaceChildren(text(t.spec, "No spec yet."));
+  else if (tab === "report") body.replaceChildren(text(t.report, "No report yet: it is written when the ticket reaches Gate 2 or gets stuck."));
+  else if (tab === "logs") {
+    if (!logTask || !t.tasks.some((x) => x.id === logTask)) logTask = t.tasks.length ? t.tasks[t.tasks.length - 1].id : null;
+    if (!logTask) return body.replaceChildren(h("div", { class: "muted" }, "No tasks yet."));
+    const sel = h("select", { onchange: (ev) => { logTask = ev.target.value; renderDetailBody(); } }, t.tasks.map((x) => h("option", { value: x.id, selected: x.id === logTask }, `${x.id} (${x.state})`)));
+    let logText = "";
+    try { logText = (await api("/api/logs/" + encodeURIComponent(logTask))).text; } catch (e) { logText = e.message; }
+    if (tab === "logs") body.replaceChildren(sel, h("pre", { style: "margin-top:8px" }, logText));
+  }
+}
+
+$("a-approve").onclick = () => act("/api/approve/" + selected, {});
+$("a-revise").onclick = async () => { if (await act("/api/revise/" + selected, { feedback: $("d-text").value })) $("d-text").value = ""; };
+$("a-reject").onclick = async () => {
+  if (!confirm("Reject this ticket? Its work is kept but it won't proceed.")) return;
+  if (await act("/api/reject/" + selected, { reason: $("d-text").value })) $("d-text").value = "";
+};
+$("d-pr-save").onclick = () => act("/api/pr/" + selected, { url: $("d-pr").value });
+$("d-close").onclick = () => { selected = null; $("detail").hidden = true; renderState(); };
+
+// ----- new task -----
+
+$("new-btn").onclick = () => $("new").showModal();
+$("new-cancel").onclick = () => $("new").close();
+$("new-form").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  const body = Object.fromEntries(new FormData($("new-form")));
+  $("new-go").disabled = true;
+  const j = await act("/api/submit", body);
+  $("new-go").disabled = false;
+  if (j) { $("new").close(); $("new-form").reset(); select(j.ticket); }
+});
+
+// ----- poll -----
+
+let busy = false;
+async function refresh() {
+  if (busy) return; busy = true;
+  try { S = await api("/api/state"); renderState(); if (selected) await refreshDetail(); }
+  catch (e) { $("p-docker").textContent = "page can't reach the factory"; $("p-docker").className = "pill bad"; }
+  finally { busy = false; }
+}
+refresh(); setInterval(refresh, 2500);
+</script>
+</body>
+</html>

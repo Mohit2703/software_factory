@@ -95,6 +95,9 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("status", help="what is running, queued and waiting on you")
     a = sub.add_parser("approve", help="pass Gate 1 or Gate 2")
     a.add_argument("ticket")
+    rv = sub.add_parser("revise", help="send a ticket at a gate (or stuck) back with your feedback")
+    rv.add_argument("ticket")
+    rv.add_argument("--feedback", required=True)
     j = sub.add_parser("reject", help="stop a ticket at a gate")
     j.add_argument("ticket")
     j.add_argument("--reason", required=True)
@@ -107,6 +110,9 @@ def main(argv: list[str] | None = None) -> int:
     im.add_argument("name", help="repo config name (config/repos/<name>.json)")
     im.add_argument("--repo", required=True, help="path to a clone of the repository")
     im.add_argument("--ref", help="lockfiles from this ref (default: the config's base)")
+    w = sub.add_parser("web", help="a web page: memory, executors, tasks, and hand tickets to the driver")
+    w.add_argument("--port", type=int, default=8765)
+    w.add_argument("--host", default="127.0.0.1", help="keep it on localhost: the page can start work")
     pr = sub.add_parser("prune", help="after merging: mark merged tickets, delete their branches and old run folders")
     pr.add_argument("--keep-days", type=float, default=7, help="days to keep run folders after merge or reject (7)")
     pr.add_argument("--dry-run", action="store_true", help="say what would be removed, change nothing")
@@ -136,6 +142,8 @@ def main(argv: list[str] | None = None) -> int:
             print(_status(conn, drv))
         elif args.cmd == "approve":
             print(drv.approve(args.ticket))
+        elif args.cmd == "revise":
+            print(drv.revise(args.ticket, args.feedback))
         elif args.cmd == "reject":
             drv.reject(args.ticket, args.reason)
         elif args.cmd == "logs":
@@ -159,6 +167,10 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"{tag} ({'built' if tag and repos.image_exists(tag) else 'not built'})")
             else:
                 print(f"built {repos.build_image(rc, repo, ref, drv.cfg['image'])}")
+        elif args.cmd == "web":
+            from .web import serve  # only this command needs it
+
+            return serve(args.host, args.port)
         elif args.cmd == "prune":
             return prune(drv, args.keep_days, args.dry_run, not args.no_fetch, args.into, args.rejected_branches)
     except (ValueError, KeyError, GitError, specmod.SpecError, FileNotFoundError, ExecutorError) as e:

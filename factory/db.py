@@ -75,6 +75,7 @@ MIGRATIONS = {
         "pruned_at": "REAL",
         "repo_config": "TEXT",  # config/repos/<name>.json, if the repo has one
         "image": "TEXT",  # the repo image, tagged by its lockfiles at base_sha
+        "pr_url": "TEXT",  # the ticket's pull request, pasted by a person (the factory never opens PRs)
     },
 }
 

@@ -17,6 +17,19 @@ bin/factory prune --dry-run   # after PRs merge: see what would be cleaned up
 bin/factory prune             # then do it
 ```
 
+## Web page
+
+```sh
+bin/factory web            # http://127.0.0.1:8765
+```
+
+Memory by driver and by executor (live `docker stats` against each task's limit, plus the budget the
+scheduler reserves against), which task runs on which executor, every task's status, and a form that hands
+a ticket to the driver (starting one if none is up). At a gate you can approve, reject, or **send it back
+with feedback** (`factory revise TICKET --feedback "..."`): Gate 1 re-runs the spec stage with your
+words, Gate 2 rebuilds with them. A person's feedback is not counted against `max_build_attempts`.
+Localhost only; POSTs need a per-run token and a matching Host header, because the page can start work.
+
 Pipeline per ticket: `spec → Gate 1 → build → check → verify → Gate 2`.
 
 | stage  | who | what it proves |
